@@ -1,6 +1,6 @@
 """
 Der EINE Dashboard-Screen - ersetzt die früheren drei Screens Environment,
-Room Dashboard und Magic Mirror (siehe HANDOFF.md/config.py für die
+Room Dashboard und Magic Mirror (siehe config.py für die
 Vorgeschichte). Optisch/technisch eine Erweiterung von WidgetCatalogScreen
 (gleiche Karten-Optik, gleicher Kachel-Mechanismus) um die Widget-Typen
 aus den beiden anderen früheren Screens:
@@ -8,7 +8,7 @@ aus den beiden anderen früheren Screens:
   - climate, air_quality, acoustic, equalizer, acceleration
     (früher screens/environment.py - lokale Tab5-Sensoren: BME688/
     Mikrofon/BMI270. BME688 selbst ist noch nicht an echte I2C-Pins
-    angeschlossen (siehe HANDOFF.md Abschnitt 2/8.3) - die Anzeige ist
+    angeschlossen (Abschnitt 2/8.3) - die Anzeige ist
     aber fertig verdrahtet und zeigt "nicht verfügbar", bis das geklärt
     ist, statt zu crashen.)
   - ha_entity, ha_switch
@@ -39,11 +39,18 @@ try:
 except ImportError:
     _HAS_LVGL = False
 
+import time
+
 import fetch_worker
 from theme import COLORS
 from i18n import STRINGS
+try:
+    from i18n import get_lang
+except ImportError:  # ältere i18n.py ohne get_lang()
+    def get_lang():
+        return "de"
 from lvgl_safety import lvgl_safe_callback
-from widgets.card import Card
+from widgets.card import Card, HEADER_HEIGHT, HEADER_GAP
 from widgets.air_quality_light import AirQualityLight, score_to_level, LEVEL_COLOR_KEY
 from widgets.sound_light import SoundLight
 from widgets.equalizer import Equalizer
@@ -54,6 +61,8 @@ from screens.widget_catalog import WidgetCatalogScreen
 CARD_TITLE_KEYS = {
     "climate": "card.climate",
     "air_quality": "card.air_quality",
+    "air_quality_ext1": "card.air_quality_ext1",
+    "air_quality_ext2": "card.air_quality_ext2",
     "acoustic": "card.acoustic",
     "equalizer": "card.equalizer",
     "acceleration": "card.acceleration",
@@ -82,13 +91,25 @@ def _style_switch(switch):
 class DashboardScreen(WidgetCatalogScreen):
     def __init__(self, screen_config, api_client, air_sensor_manager, accel_source,
                  mic_source, history, ha_client, atom_clients=None, sd_logger=None,
-                 parent=None, on_menu_pressed=None):
+                 parent=None, on_menu_pressed=None, history_long=None,
+                 external_histories=None, external_sources_cfg=None,
+                 wled_devices=None):
         self.mic = mic_source
         self.history = history
+        # Für die neuen Diagramm-Widgets (Balken-/Liniendiagramm, siehe
+        # widget_catalog.py::_build_chart_widget()) - dieselben In-RAM-
+        # Ringpuffer, die main.py bereits für /sensors (SensorHistoryScreen)
+        # und die Web-UI-Grafiken (web_server.py::get_ram_history) benutzt,
+        # hier zusätzlich fürs Haupt-Dashboard verdrahtet. Rein additiv,
+        # None-Defaults halten diese Klasse abwärtskompatibel zu jedem
+        # Aufrufer, der (noch) nichts davon übergibt.
+        self.history_long = history_long
+        self.external_histories = external_histories or []
+        self.external_sources_cfg = external_sources_cfg or []
         self.sd_logger = sd_logger
         self.ha_client = ha_client
-        # Clients für die gepairten M5Stack-Atom-2-Relais-Boards (Phase C,
-        # siehe HANDOFF.md - inzwischen ZWEI unabhängige physische Boards,
+        # Clients für die gepairten M5Stack-Atom-2-Relais-Boards (Phase C -
+        # inzwischen ZWEI unabhängige physische Boards,
         # je 2 Relais) - Liste, Index entspricht config.json
         # "atom_boards"[i] bzw. dem "board_index"-Feld eines
         # relay_pair-Widgets (siehe _build_relay_pair()). Leere Liste,
@@ -105,7 +126,8 @@ class DashboardScreen(WidgetCatalogScreen):
         # zusätzlich definiert (_build_climate, _build_ha_switch, ...),
         # da _build_widget() generisch per getattr() dispatcht.
         super().__init__(screen_config, api_client, air_sensor_manager,
-                          accel_source, parent, on_menu_pressed)
+                          accel_source, parent, on_menu_pressed,
+                          wled_devices=wled_devices)
 
     # ---- Klima (BME688 Temperatur/Feuchte/Druck) ----
     def _build_climate(self, card, cfg):
@@ -141,6 +163,34 @@ class DashboardScreen(WidgetCatalogScreen):
             "value": card.add_label("--", font=lv.font_montserrat_48, color=COLORS["fg"]),
         }
 
+    # ---- Luftqualität (externe BME688-Sensoren "Extern 1"/"Extern 2",
+    # siehe main.py::external_sensor_log_task()) - Nutzerwunsch: dieselbe
+    # Ampel-Kachel wie beim lokalen Sensor, nur eben für die beiden
+    # optionalen externen Quellen. Anders als _build_air_quality() gibt es
+    # hier KEINEN eigenen Netzwerk-Fetch - der externe Sensor wird
+    # ohnehin schon im Hintergrund von main.py::external_sensor_log_task()
+    # abgefragt und in external_histories geschrieben (dasselbe Prinzip
+    # wie bei den Balken-/Liniendiagrammen, siehe widget_catalog.py::
+    # _chart_history_rows()); diese Kachel liest nur den jüngsten Eintrag
+    # daraus (siehe _refresh_local_sensors() unten).
+    def _build_air_quality_ext(self, card, cfg, idx):
+        title_key = "air_quality_ext1" if idx == 0 else "air_quality_ext2"
+        card.add_title(cfg.get("title") or STRINGS[CARD_TITLE_KEYS[title_key]],
+                        font=lv.font_montserrat_24, color=COLORS["accent"])
+        light = AirQualityLight(card.content_parent(), diameter=58)
+        card.place(light)
+        self._parts[cfg["id"]] = {
+            "kind": "air_quality_ext", "ext_idx": idx,
+            "light": light,
+            "value": card.add_label("--", font=lv.font_montserrat_48, color=COLORS["fg"]),
+        }
+
+    def _build_air_quality_ext1(self, card, cfg):
+        self._build_air_quality_ext(card, cfg, 0)
+
+    def _build_air_quality_ext2(self, card, cfg):
+        self._build_air_quality_ext(card, cfg, 1)
+
     # ---- Akustik (Schallpegel-Ampel) ----
     def _build_acoustic(self, card, cfg):
         card.add_title(cfg.get("title") or STRINGS[CARD_TITLE_KEYS["acoustic"]],
@@ -167,6 +217,170 @@ class DashboardScreen(WidgetCatalogScreen):
         card.place(eq)
         self._parts[cfg["id"]] = {"kind": "equalizer", "equalizer": eq}
 
+    # ---- Lärmpegel (Nutzerwunsch: Noise-Level-Anzeige aus dem Core2-
+    # Projekt, an die Kachel-Optik angepasst) - großer dB-Wert (farbig
+    # nach Lautstärke), Spitzenwert der letzten Minute und darunter
+    # Frequenzbalken (ein Balken pro Band aus LocalMicSource.EQ_BANDS_HZ).
+    # Zusätzliches Widget, Akustik-Ampel und Equalizer bleiben unverändert.
+    # Aktualisierung: bei jeder Mikrofon-Messung (20s-Takt) UND zusätzlich
+    # über main.py::noise_level_task() SEKÜNDLICH (Nutzerwunsch), aber nur
+    # solange dieses Widget auf dem aktiven Dashboard ist. ----
+    NOISE_INTERVAL_S = 1
+    # Texte je Sprache (Web-UI /system -> Sprache). ASCII, weil die
+    # Display-Schriften keine Umlaute können. Ein Sprachwechsel baut das
+    # Dashboard per Live-Reload neu auf, der Titel passt sich also an.
+    NOISE_TEXT = {
+        "de": {"title": "LAERMPEGEL", "peak": "max"},
+        "en": {"title": "NOISE LEVEL", "peak": "peak"},
+    }
+
+    def _noise_text(self, key):
+        lang = get_lang() if callable(get_lang) else "de"
+        return self.NOISE_TEXT.get(lang, self.NOISE_TEXT["en"]).get(key, "")
+    NOISE_QUIET_DB = 55    # darunter grün
+    NOISE_LOUD_DB = 70     # ab hier rot, dazwischen amber
+    NOISE_PEAK_WINDOW_MS = 60000
+
+    def _build_noise_level(self, card, cfg):
+        card.add_title(cfg.get("title") or self._noise_text("title"), font=lv.font_montserrat_24, color=COLORS["accent"])
+        content_w = max(card.w - 2 * card.padding, 40)
+        body_h = max(card.h - HEADER_HEIGHT - HEADER_GAP - 2 * card.padding, 60)
+
+        # Obere Zeile: dB-Wert links, Spitzenwert rechts
+        top = lv.obj(card.content_parent())
+        top.set_size(content_w, 60)
+        top.set_style_bg_opa(0, 0)
+        top.set_style_border_width(0, 0)
+        top.set_style_pad_all(0, 0)
+        top.remove_flag(lv.obj.FLAG.SCROLLABLE)
+        top.set_flex_flow(lv.FLEX_FLOW.ROW)
+        top.set_flex_align(lv.FLEX_ALIGN.SPACE_BETWEEN, lv.FLEX_ALIGN.END, lv.FLEX_ALIGN.END)
+        card.place(top)
+        value = lv.label(top)
+        value.set_text("--")
+        value.set_style_text_font(lv.font_montserrat_48, 0)
+        value.set_style_text_color(_hex(COLORS["fg"]), 0)
+        peak = lv.label(top)
+        peak.set_text("")
+        peak.set_style_text_font(lv.font_montserrat_24, 0)
+        peak.set_style_text_color(_hex(COLORS["fg_dim"]), 0)
+
+        # Frequenzbalken (absolut positioniert, nur Höhe/Position ändern sich)
+        bars_h = max(body_h - 60 - 8, 16)
+        bars_box = lv.obj(card.content_parent())
+        bars_box.set_size(content_w, bars_h)
+        bars_box.set_style_bg_opa(0, 0)
+        bars_box.set_style_border_width(0, 0)
+        bars_box.set_style_pad_all(0, 0)
+        bars_box.remove_flag(lv.obj.FLAG.SCROLLABLE)
+        card.place(bars_box)
+        num_bands = len(LocalMicSource.EQ_BANDS_HZ) or 8
+        gap = 6
+        bar_w = max((content_w - gap * (num_bands - 1)) // num_bands, 4)
+        bars = []
+        for i in range(num_bands):
+            bar = lv.obj(bars_box)
+            bar.set_size(bar_w, 2)
+            bar.set_pos(i * (bar_w + gap), bars_h - 2)
+            bar.set_style_radius(3, 0)
+            bar.set_style_border_width(0, 0)
+            bar.set_style_pad_all(0, 0)
+            bar.set_style_bg_color(_hex(COLORS["fg_faint"]), 0)
+            bar.set_style_bg_opa(255, 0)
+            bar.remove_flag(lv.obj.FLAG.SCROLLABLE)
+            bars.append(bar)
+
+        self._parts[cfg["id"]] = {
+            "kind": "noise_level", "value": value, "peak": peak, "bars": bars,
+            "bars_h": bars_h, "bar_w": bar_w, "gap": gap, "history": [],
+            # Fest 1s (Nutzerwunsch) - ein älteres "interval_s" in der
+            # gespeicherten config.json wird bewusst ignoriert.
+            "interval_s": self.NOISE_INTERVAL_S,
+        }
+
+    def _noise_color(self, db):
+        if db is None:
+            return COLORS["fg_faint"]
+        if db < self.NOISE_QUIET_DB:
+            return COLORS["up"]
+        if db < self.NOISE_LOUD_DB:
+            return COLORS["amber"]
+        return COLORS["red"]
+
+    def _paint_noise_level(self, parts, mic_reading):
+        if mic_reading is None or not mic_reading.ok:
+            parts["value"].set_text("--")
+            parts["peak"].set_text("")
+            return
+        db = mic_reading.db
+        if db is None:
+            return
+        color = self._noise_color(db)
+        # PERFORMANCE: nur ändern, was sich wirklich geändert hat - jedes
+        # set_text/set_style/set_height lässt LVGL den Bereich neu zeichnen
+        text = "%d dB" % round(db)
+        if parts.get("last_text") != text:
+            parts["value"].set_text(text)
+            parts["last_text"] = text
+        color_changed = parts.get("last_color") != color
+        if color_changed:
+            parts["value"].set_style_text_color(_hex(color), 0)
+            parts["last_color"] = color
+
+        # Spitzenwert der letzten Minute
+        now = time.ticks_ms()
+        hist = parts["history"]
+        hist.append((now, db))
+        while hist and time.ticks_diff(now, hist[0][0]) > self.NOISE_PEAK_WINDOW_MS:
+            hist.pop(0)
+        peak_db = max(v for _, v in hist)
+        peak_text = "%s %d" % (self._noise_text("peak"), round(peak_db))
+        if parts.get("last_peak") != peak_text:
+            parts["peak"].set_text(peak_text)
+            parts["last_peak"] = peak_text
+
+        # Balken: Bandverteilung (relativ zum lautesten Band, die Bänder
+        # kommen als 0-100-Werte aus microphone.py) mal Gesamtpegel
+        # (30 dB = fast leer, 90 dB = volle Höhe), damit leise Räume nicht
+        # trotzdem einen vollen Balken zeigen.
+        bands = [b if b is not None else 0 for b in (mic_reading.bands or [])]
+        max_band = max(bands) if bands else 0
+        level = min(1.0, max(0.05, (db - 30.0) / 60.0))
+        bars_h = parts["bars_h"]
+        heights = parts.get("last_heights")
+        if heights is None:
+            heights = parts["last_heights"] = [None] * len(parts["bars"])
+        for i, bar in enumerate(parts["bars"]):
+            frac = (bands[i] / max_band) if (i < len(bands) and max_band > 0) else 0.0
+            h = max(2, int(bars_h * min(1.0, frac * level)))
+            if heights[i] is None or abs(h - heights[i]) >= 2:   # 1-Pixel-Zittern ignorieren
+                bar.set_height(h)
+                bar.set_y(bars_h - h)
+                heights[i] = h
+            if color_changed:
+                bar.set_style_bg_color(_hex(color), 0)
+
+    def needs_mic_bands(self):
+        """True, wenn ein Widget auf diesem Dashboard die Frequenzbänder
+        zeigt - sonst überspringt sensors/microphone.py die Bandberechnung."""
+        for p in self._parts.values():
+            if p.get("kind") in ("equalizer", "noise_level"):
+                return True
+        return False
+
+    def has_noise_level(self):
+        return any(p.get("kind") == "noise_level" for p in self._parts.values())
+
+    def noise_level_interval(self):
+        intervals = [p["interval_s"] for p in self._parts.values() if p.get("kind") == "noise_level"]
+        return min(intervals) if intervals else 5
+
+    def update_noise_level(self, mic_reading):
+        """Schneller Update-Pfad (main.py::noise_level_task())."""
+        for parts in self._parts.values():
+            if parts.get("kind") == "noise_level":
+                self._paint_noise_level(parts, mic_reading)
+
     # ---- Beschleunigung/Erschütterung (BMI270) ----
     def _build_acceleration(self, card, cfg):
         card.add_title(cfg.get("title") or STRINGS[CARD_TITLE_KEYS["acceleration"]],
@@ -188,8 +402,8 @@ class DashboardScreen(WidgetCatalogScreen):
 
     # ---- Schalter (Home Assistant, aktuell deaktiviert, siehe config.py
     # "home_assistant.enabled") - Atom-Relais-Boards laufen NICHT mehr
-    # über diesen Widget-Typ, siehe _build_relay_pair() unten (Phase C,
-    # HANDOFF.md: der Nutzer hat inzwischen zwei physische Atom-Boards). ----
+    # über diesen Widget-Typ, siehe _build_relay_pair() unten (Phase C:
+    # der Nutzer hat inzwischen zwei physische Atom-Boards). ----
     def _build_ha_switch(self, card, cfg):
         backend = cfg.get("backend", "ha")
         if backend != "ha":
@@ -201,7 +415,7 @@ class DashboardScreen(WidgetCatalogScreen):
             # entity_id).
             card.add_title("? (unbekanntes Backend)", font=lv.font_montserrat_24, color=COLORS["red"])
             print("_build_ha_switch(): unerwartetes Backend %r bei Widget %r übersprungen "
-                  "(Atom-Relais laufen jetzt über relay_pair, siehe HANDOFF.md Phase C)."
+                  "(Atom-Relais laufen jetzt über relay_pair, Phase C)."
                   % (backend, cfg.get("id")))
             self._parts[cfg["id"]] = {"kind": "ha_switch", "backend": backend}
             return
@@ -243,7 +457,7 @@ class DashboardScreen(WidgetCatalogScreen):
         Absicherung gegen eine Exception (siehe lvgl_safety.py-Docstring
         für die ausführliche Begründung) läuft jetzt über den
         @lvgl_safe_callback-Decorator statt über ein eigenes try/except
-        (Optimierungs-Backlog Punkt 2, siehe HANDOFF.md)."""
+        (Optimierungs-Backlog Punkt 2)."""
         @lvgl_safe_callback(label="HA-Schalter %s" % entity_id)
         def _handler(e):
             sw = e.get_target()
@@ -269,7 +483,7 @@ class DashboardScreen(WidgetCatalogScreen):
         return result
 
     # ---- Relais-Paar: BEIDE Schalter eines physischen Atom-Boards
-    # UNTEREINANDER in EINER Kachel (Phase C, siehe HANDOFF.md - der
+    # UNTEREINANDER in EINER Kachel (Phase C - der
     # Nutzer hat zwei unabhängige Atom-Boards mit je 2 Relais, z.B.
     # "Schreibtisch" und "Regal"). "board_index" verweist per Index auf
     # config.json "atom_boards"/self.atom_clients; "labels" sind die vom
@@ -334,8 +548,8 @@ class DashboardScreen(WidgetCatalogScreen):
         aktiv, ...), springt der Schalter wieder in die Position VOR dem
         Antippen zurück, statt einen ungeprüften Zustand stehen zu lassen.
         Absicherung läuft jetzt über @lvgl_safe_callback statt über ein
-        eigenes try/except (Optimierungs-Backlog Punkt 2, siehe
-        HANDOFF.md) - hier ist genau dieses Muster (fehlende Absicherung)
+        eigenes try/except (Optimierungs-Backlog Punkt 2)
+        - hier ist genau dieses Muster (fehlende Absicherung)
         schon einmal aufgetreten und hat das ganze Gerät eingefroren."""
         switch = switch_entry["switch"]
         state_label = switch_entry["state_label"]
@@ -437,11 +651,38 @@ class DashboardScreen(WidgetCatalogScreen):
                     # Wetter/Klima zeigen bei fehlendem Wert auch nur "--").
                     parts["value"].set_text("--")
 
+            elif kind == "air_quality_ext":
+                # AUDIT-FIX (Nutzerwunsch: Ampel-Kachel auch für Extern 1/2)
+                # - kein eigener Fetch hier, nur Lesen des jüngsten Eintrags
+                # aus external_histories (wird im Hintergrund von
+                # main.py::external_sensor_log_task() befüllt, siehe
+                # Docstring von _build_air_quality_ext() oben) - dieselbe
+                # "nicht konfiguriert/aktiviert"-Prüfung wie in
+                # widget_catalog.py::_chart_history_rows().
+                idx = parts["ext_idx"]
+                src_cfg = (self.external_sources_cfg[idx]
+                           if idx < len(self.external_sources_cfg) else {})
+                if not (src_cfg.get("base_url") and src_cfg.get("enabled")):
+                    parts["light"].set_score(None)
+                    parts["value"].set_text(STRINGS["mm.climate_ext.unavailable"])
+                    continue
+                buf = (self.external_histories[idx]._buf
+                       if idx < len(self.external_histories) else [])
+                iaq_score = buf[-1][1].get("iaq_score") if buf else None
+                parts["light"].set_score(iaq_score)
+                if iaq_score is not None:
+                    parts["value"].set_text(STRINGS["air_quality.value_line"] % iaq_score)
+                else:
+                    parts["value"].set_text("--")
+
             elif kind == "acoustic" and mic_reading is not None and mic_reading.ok:
                 parts["light"].set_level(mic_reading.db)
                 # Nur der aktuelle Pegel, kein Peak-Wert mehr - gleiches
                 # Prinzip wie bei der Luftqualitäts-Ampel oben.
                 parts["value"].set_text(STRINGS["acoustic.value_line"] % mic_reading.db)
+
+            elif kind == "noise_level" and mic_reading is not None:
+                self._paint_noise_level(parts, mic_reading)
 
             elif kind == "equalizer" and mic_reading is not None and mic_reading.ok and mic_reading.bands:
                 parts["equalizer"].update(mic_reading.bands)
@@ -464,8 +705,8 @@ class DashboardScreen(WidgetCatalogScreen):
         # Home Assistant (aktuell deaktiviert, siehe config.py
         # "home_assistant.enabled") - ha_entity und ha_switch (nur noch
         # Backend "ha", siehe _build_ha_switch()). Atom-Relais laufen
-        # separat über relay_pair-Widgets weiter unten (Phase C, siehe
-        # HANDOFF.md) - EIN get_status()-Aufruf PRO BOARD, da jeder davon
+        # separat über relay_pair-Widgets weiter unten (Phase C)
+        # - EIN get_status()-Aufruf PRO BOARD, da jeder davon
         # ohnehin immer BEIDE Relais dieses einen Boards auf einmal liefert.
         # Blockierende Netzwerk-Abrufe (HA/Atom) laufen ab jetzt im
         # Hintergrund (fetch_worker.submit_cached) - frueher direkt hier im

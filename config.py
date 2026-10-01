@@ -74,7 +74,18 @@ _DEFAULT_DASHBOARD_WIDGETS = [
     {"id": "warnings", "type": "warnings", "position": "r1-c1", "enabled": False,
      "ars": ""},  # Amtlicher Regionalschlüssel - Suche unter warnung.bund.de
     {"id": "server_status", "type": "server_status", "position": "r1-c1", "enabled": False,
-     "rotation_s": 15},
+     # Eigene IP/eigener An-Aus-Schalter, genau wie beim Computer-Status-
+     # Widget (base_url) - vorher lief dieses Widget über die globale,
+     # geteilte "server"-Sektion (cfg["server"]["enabled"]/["base_url"]),
+     # die per Standard AUS war UND von keinem anderen Widget mehr benutzt
+     # wird (alle anderen früheren Magic-Mirror-Server-Proxy-Widgets wurden
+     # längst auf direkte Abrufe umgestellt, siehe widget_sources.py) -
+     # dieses Widget war die letzte, leicht übersehbare Ausnahme und damit
+     # die Ursache des gemeldeten "Docker-Widget-Problems": ohne die
+     # separate Aktivierung in /system blieb die Kachel für immer auf
+     # "nicht verfügbar" stehen, ohne dass in der Widget-eigenen
+     # Konfiguration ein Hinweis darauf zu sehen war.
+     "base_url": "", "rotation_s": 15},
     {"id": "air_quality_mirror", "type": "air_quality_mirror", "position": "r1-c1", "enabled": False,
      "location": "Hamburg", "latitude": 53.5511, "longitude": 9.9937},
     {"id": "equalizer", "type": "equalizer", "position": "r1-c1", "enabled": False},
@@ -111,6 +122,27 @@ _DEFAULT_DASHBOARD_WIDGETS = [
      "items": [{"text": "Beispiel-Eintrag", "done": False}]},
     {"id": "logo", "type": "logo", "position": "r1-c1", "enabled": False,
      "file": "logo1.bin", "col_span": 1},
+    # AUDIT-FIX (Nutzer-Meldung: "ich kann das widget noch nicht sehen") -
+    # anders als bei den Diagramm-Widgets (eigener "+"-Mechanismus in
+    # dashboard.js, siehe addChartRow()) gibt es für "normale" Widget-
+    # Typen KEIN dynamisches Hinzufügen im Editor - ein Typ taucht dort
+    # nur als (zunächst deaktivierte) Zeile auf, wenn er hier im festen
+    # Katalog steht (_migrate_widget_fields() zieht fehlende Einträge bei
+    # JEDEM config.load() automatisch in bereits gespeicherte Dashboard-
+    # Profile nach). Diese drei neuen Widget-Typen fehlten hier bisher.
+    {"id": "air_quality_ext1", "type": "air_quality_ext1", "position": "r1-c1", "enabled": False},
+    {"id": "air_quality_ext2", "type": "air_quality_ext2", "position": "r1-c1", "enabled": False},
+    {"id": "wled_light", "type": "wled_light", "position": "r1-c1", "enabled": False},
+    # Lärmpegel (Nutzerwunsch, Noise-Level-Anzeige aus dem Core2-Projekt) -
+    # aktualisiert sich sekündlich, solange das Widget auf dem aktiven
+    # Dashboard ist (siehe main.py::noise_level_task()).
+    {"id": "noise_level", "type": "noise_level", "position": "r1-c1", "enabled": False},
+    # DC-Monitor (Micro-Datacenter-Überwachung, GET <base_url>/api/widget)
+    {"id": "dc_monitor", "type": "dc_monitor", "position": "r1-c1", "enabled": False,
+     "base_url": "http://192.168.1.10:5036", "col_span": 2, "row_span": 2},
+    # DC-Monitor-Ampel (gleiche Datenquelle, Darstellung wie die anderen Ampeln)
+    {"id": "dc_monitor_light", "type": "dc_monitor_light", "position": "r1-c1", "enabled": False,
+     "base_url": "http://192.168.1.10:5036"},
 ]
 
 
@@ -122,6 +154,52 @@ DEFAULTS = {
     # ap_password: wird beim ersten Access-Point-Start zufaellig erzeugt (siehe
     # wifi_manager.ap_password()) - frueher fest "configure123" (oeffentlich im Repo).
     "wifi": {"ssid": "", "password": "", "ap_password": ""},
+    # IP-Einstellungen für WLAN und das optionale LAN-Modul (W5500 mit PoE,
+    # SKU K012-C-V12) - siehe net_config.py. Pins -1 = noch nicht gesetzt;
+    # die richtigen Werte hängen von den DIP-Schaltern des Moduls ab.
+    "network": {
+        "wlan": {"ip_mode": "dhcp", "ip": "", "netmask": "255.255.255.0",
+                 "gateway": "", "dns": ""},
+        "lan": {"enabled": False, "cs": -1, "rst": -1, "int": -1, "prefer": True,
+                "ip_mode": "dhcp", "ip": "", "netmask": "255.255.255.0",
+                "gateway": "", "dns": ""},
+        # Sensor-Access-Point für die NanoC6 (ersetzt den AP des Core2):
+        #   "off"    - aus (WLAN wie bisher Heimnetz, Setup-AP nur als Notfall)
+        #   "lan"    - Heimnetz über das LAN-Modul, WLAN NUR als Sensor-AP
+        #   "always" - zusätzlich zum Heim-WLAN (AP+STA, experimentell; der
+        #              AP-Kanal folgt dann dem Kanal des Heim-WLANs)
+        # Gleiche SSID/Passwort wie beim Core2 -> die Sensoren buchen sich
+        # ohne Umkonfiguration beim Tab5 ein (AP-Adresse ebenfalls 192.168.4.1).
+        "sensor_ap": {"mode": "off", "ssid": "Tab5-AP", "password": "", "channel": 6},
+    },
+    # Sensor-Hub (sensor_hub.py): das Tab5 fragt die NanoC6/BME688 selbst
+    # ab - ersetzt den Core2 SensorHub. Werte wie dessen config_store
+    # ("sensors"/"diff"/"widgets.noise"). Extern 1/2 kommen bei enabled=True
+    # aus Slot 1/2 (Namen aus room_sensor.external_sources). /api/data liefert
+    # dieselbe Struktur wie der Core2.
+    "sensor_hub": {
+        "enabled": False,
+        "poll_interval_s": 10,
+        "offline_after_s": 60,
+        "scan_start": 2,
+        "scan_end": 12,
+        "scan_interval_s": 20,
+        "timeout_s": 3,
+        "api_path": "/api/status",
+        "window_s": 30,
+        "slots": [
+            {"host": "", "match_name": "", "temp_offset": 0.0, "humidity_offset": 0.0, "pressure_offset": 0.0},
+            {"host": "", "match_name": "", "temp_offset": 0.0, "humidity_offset": 0.0, "pressure_offset": 0.0},
+        ],
+        "diff": {"invert": False, "zero_offset_pa": 0.0},
+        # Mikrofon des Tab5 (gilt auch für die Lärm-Widgets). 100 = bisherige
+        # Tab5-Kalibrierung (der Core2 hatte 94 für SEIN Mikrofon).
+        "noise": {"enabled": True, "calibration_offset_db": 100.0,
+                  "warn_threshold_db": 70, "alert_threshold_db": 85},
+        # /api/data ohne Web-UI-Passwort erlauben (wie beim Core2, für den
+        # Tracker) - enthält nur Messwerte.
+        "api_data_public": False,
+    },
     "general": {
         # Für die Uhr (widgets/clock_widget.py) und den Kalender
         # (widget_sources.py::fetch_calendar) - siehe ntp_clock.py.
@@ -132,22 +210,24 @@ DEFAULTS = {
         "utc_offset": 1,
         "dst_auto": True,
     },
+    # AUDIT-FIX (Docker-Widget-Problem): diese Sektion
+    # war zuletzt NUR NOCH vom server_status-Widget benutzt (über die
+    # geteilte api_client.ApiClient-Instanz) - alle anderen früheren
+    # Magic-Mirror-Server-Widgets (News, Krypto, Wetter, Aktien, Zitat,
+    # Kalender, Warnungen, Luftqualität-Mirror, Elbe-Pegel, EWS, DEFCON)
+    # laufen längst über direkte Abrufe (siehe widget_sources.py) und der
+    # Remote-Fallback des Luftsensors über room_sensor.mode. server_status
+    # hat jetzt (Nutzerwunsch) eine EIGENE "base_url" direkt am Widget,
+    # wie das Computer-Status-Widget - diese Sektion bleibt nur noch aus
+    # Kompatibilitätsgründen (ältere config.json) bestehen, wird aber von
+    # keinem Widget/keiner Web-UI-Seite mehr gelesen oder geschrieben.
     "server": {
-        # Standardmäßig AUS - kein separater Magic-Mirror-Flask-Server
-        # geplant (siehe Chat-Verlauf: alles soll möglichst autark auf dem
-        # Tab5 laufen, News/Krypto/Wetter/etc. später über direkte APIs
-        # statt eines Proxy-Servers - eigenes Folgeprojekt). Solange "enabled"
-        # hier False ist, schlagen alle Magic-Mirror-Server-Widgets (News,
-        # Krypto, Wetter, Aktien, Zitat, Kalender, Server-Status, Warnungen,
-        # Luftqualität-Mirror, Elbe-Pegel, EWS, DEFCON) und der Remote-
-        # Fallback des Luftsensors SOFORT fehl statt zu versuchen, den Server
-        # zu erreichen - siehe api_client.py::ApiClient.enabled.
         "enabled": False,
         "base_url": "http://192.168.1.10:5031",
     },
     "atom_boards": [
-        # Bis zu 2 unabhängige M5Stack-Atom-2-Relais-Boards (Phase C, siehe
-        # HANDOFF.md - Nutzer hat inzwischen ein zweites Board, je 2
+        # Bis zu 2 unabhängige M5Stack-Atom-2-Relais-Boards (Phase C -
+        # Nutzer hat inzwischen ein zweites Board, je 2
         # Relais). Jedes Board bekommt genau EIN "relay_pair"-Dashboard-
         # Widget (siehe screens.dashboard.widgets weiter unten,
         # "board_index" verweist per Index hierher). Standardmäßig AUS,
@@ -184,27 +264,30 @@ DEFAULTS = {
         ],
     },
     "room_sensor": {
-        "mode": "auto",              # "auto" | "local_only" | "remote_only" | "both"
-        "history_max_points": 4320,   # 24h Verlauf bei 20s-Takt (RAM-Ringpuffer für die Screens) -
-                                        # bei >23MB freiem RAM (siehe Speicher-Check) unproblematisch
+        # AUDIT-FIX (Nutzerwunsch): Default von "auto" auf "local_only"
+        # geändert - der alte Remote-Fallback (fester "Magic-Mirror-Proxy
+        # /api/env-sensor", siehe sensors/air_quality.py::RemoteSensorSource -
+        # NICHT dasselbe wie die Extern 1/2-Quellen!) wird nicht genutzt und
+        # war bei fehlendem lokalem BME688 nur eine Quelle für irreführende
+        # Fehlermeldungen ("BME688 nicht ok" mit Netzwerk-Fehlertexten).
+        # WICHTIG: gilt nur für NEUE/zurückgesetzte config.json - auf einem
+        # Gerät mit bereits gespeicherter Einstellung bitte einmalig im
+        # Web-UI (/sensors -> Einstellungen -> Sensor-Modus) umstellen,
+        # _merge_defaults() überschreibt einen vorhandenen Wert nicht.
+        "mode": "local_only",        # "auto" | "local_only" | "remote_only" | "both"
         "poll_interval_s": 20,
+        # Messtakt NUR für den lokalen BME688/Mikrofon-Zyklus (local_sensor_log_task)
+        # - 10 s wie die Abfrage der externen Sensoren. poll_interval_s oben
+        # bleibt der Takt für Dashboard-Refresh/Online-Widgets.
+        "local_interval_s": 10,
         "recheck_local_every_s": 30,   # wie oft neu geprüft wird, ob BME688 inzwischen da ist
-        # Wie oft auf die SD-Karte geloggt werden soll, SOBALD das
-        # MicroPython-P4-SD-Problem gelöst ist (siehe README) - schon
-        # jetzt als Einstellung angelegt (Phase B, siehe HANDOFF.md:
-        # "kann jetzt schon als Einstellung angelegt werden, auch wenn
-        # sie mangels funktionierender SD-Karte noch nichts bewirkt").
-        # sensors/sd_logger.py::SDLogger liest das, sobald SD-Logging
-        # tatsächlich losgeht.
-        "sd_log_interval_s": 60,
-        "web_chart_hours": 6,           # Zeitfenster der Web-UI-Grafiken (von der SD-Karte)
         # Korrekturfaktoren für den lokalen BME688, wie im Core2-
         # Referenzprojekt (dort config.py "offsets") - additiv auf den
         # Rohwert, z.B. gegen einen selbst verursachten Eigenwärme-Versatz
         # durch die Nähe zu Display/Elektronik im Gehäuse.
         "offsets": {"temp_c": 0.0, "humidity": 0.0, "pressure_hpa": 0.0},
         # Bis zu 2 externe Core2-MiniDash-BME688-Sensoren fuer den
-        # Sensor-Dashboard-Screen (Phase A, siehe HANDOFF.md) - dieselbe
+        # Sensor-Dashboard-Screen (Phase A) - dieselbe
         # API wie beim "climate_ext"-Widget im Haupt-Dashboard (siehe
         # widget_sources.py::fetch_climate_ext()), hier aber eigenstaendig
         # konfiguriert (unabhaengig davon, ob das climate_ext-Widget selbst
@@ -228,6 +311,12 @@ DEFAULTS = {
         "burn_in_readings": 10,     # Messungen, bevor der erste Score gezeigt wird
         "tau_up_h": 1.0,            # rolling: wie schnell die Baseline steigt, wenn die Luft besser wird
         "tau_down_h": 24.0,         # rolling: wie schnell die Baseline alte gute Luft "vergisst"
+        # Feuchte-Anteil des IAQ-Scores (siehe sensors/iaq_tracker.py) - vorher nur
+        # als Konstruktor-Default in IAQTracker gesetzt, nie aus der Config gelesen
+        # (Audit-Fix). hum_baseline = "ideale" Luftfeuchtigkeit in %, hum_weight =
+        # Anteil am Gesamtscore (0.25 = 25%, Rest = Gaswiderstand-Anteil).
+        "hum_baseline": 40.0,
+        "hum_weight": 0.25,
         # Zuletzt gelernte Gas-Baseline (Ohm) + Zeitstempel: ueberlebt Neustarts, damit nach
         # einem Stromausfall nicht jedes Mal neu kalibriert werden muss (siehe main.py).
         "saved_baseline": 0,
@@ -244,10 +333,20 @@ DEFAULTS = {
     "microphone": {
         "sample_window": 512,
     },
-    "sd_logging": {
-        "enabled": True,
-        "base_path": "/sd/logs",
-        "flush_every": 10,  # alle 10 Messungen auf SD flushen (Schreib-Lebensdauer schonen)
+    # WLED-Lichtsteuerung (Nutzerwunsch: EIN Dashboard-Widget mit Farbrad +
+    # Helligkeit, das ALLE konfigurierten WLED-ESP32 gleichzeitig/synchron
+    # steuert, siehe widget_catalog.py::_build_wled_light()) - bis zu 4
+    # Geräte, jedes mit eigener Basis-URL (z.B. "http://192.168.1.40"),
+    # WLED beantwortet /json/state selbst unter dieser Adresse. Wie bei
+    # "external_sources" wirkt eine Änderung dieser Liste erst nach einem
+    # Neustart (siehe main.py, wird nur einmal beim Boot eingelesen).
+    "wled_lights": {
+        "devices": [
+            {"base_url": "", "enabled": False},
+            {"base_url": "", "enabled": False},
+            {"base_url": "", "enabled": False},
+            {"base_url": "", "enabled": False},
+        ],
     },
     # Ein einziges konsolidiertes Dashboard (ersetzt die früheren drei
     # Screens Environment/Room-Dashboard/Magic-Mirror) - alle 25 Widgets
@@ -273,6 +372,20 @@ DEFAULTS = {
             {"id": "dashboard2", "name": "Dashboard 2",
              "grid": {"cols": 4, "rows": 3},
              "widgets": _clone_default_dashboard_widgets()},
+            # Drittes Profil (Nutzerwunsch) - gleiche Standardbelegung wie
+            # die anderen beiden, der Nutzer kann es danach frei umbauen.
+            # _migrate_dashboard3() unten holt dieses Profil auch auf
+            # Geräten nach, die schon eine config.json mit nur 2 Profilen
+            # gespeichert haben (siehe dortigen Docstring).
+            {"id": "dashboard3", "name": "Dashboard 3",
+             "grid": {"cols": 4, "rows": 3},
+             "widgets": _clone_default_dashboard_widgets()},
+            # Viertes Profil (Nutzerwunsch) - ersetzt das frühere, separate
+            # Sensor-Dashboard (zu rechenintensiv). Gleiche Standardbelegung,
+            # frei umbaubar, z.B. mit Diagramm-Widgets für die Sensoren.
+            {"id": "dashboard4", "name": "Dashboard 4",
+             "grid": {"cols": 4, "rows": 3},
+             "widgets": _clone_default_dashboard_widgets()},
         ],
         "active_dashboard_id": "dashboard1",
     },
@@ -283,7 +396,7 @@ DEFAULTS = {
 
 
 # ---------------------------------------------------------------------------
-# Debounced Save (Optimierungs-Backlog Punkt 3, siehe HANDOFF.md) -
+# Debounced Save (Optimierungs-Backlog Punkt 3) -
 # request_save() merkt eine Änderung nur vor (Dirty-Flag), statt sofort zu
 # schreiben; flush_pending() (periodisch von main.py::
 # config_save_debounce_task() aufgerufen) schreibt sie erst, wenn seit der
@@ -316,8 +429,28 @@ def load():
     _migrate_atom_config(cfg)
     _migrate_atom_switches_to_relay_pairs(cfg)
     _migrate_dashboard_profiles(cfg)
+    _migrate_missing_dashboards(cfg)
     _migrate_widget_fields(cfg)
+    _drop_obsolete_keys(cfg)
     return cfg
+
+
+def _drop_obsolete_keys(cfg):
+    """Nicht mehr benutzte Einstellungen entfernen (Messwerte nur noch im RAM,
+    kein SD-Logging, keine Web-Grafik mehr) - idempotent."""
+    cfg.pop("sd_logging", None)
+    # Diagramm-Widgets: Zeitraum max. 6 h (Länge des RAM-Verlaufs)
+    for profile in (cfg.get("screens", {}) or {}).get("dashboards", []) or []:
+        for w in profile.get("widgets", []) or []:
+            try:
+                if int(w.get("range_s", 0)) > 21600:
+                    w["range_s"] = 21600
+            except (TypeError, ValueError):
+                pass
+    rs = cfg.get("room_sensor")
+    if isinstance(rs, dict):
+        for k in ("sd_log_interval_s", "web_chart_hours", "history_max_points"):
+            rs.pop(k, None)
 
 
 # ---------------------------------------------------------------------------
@@ -536,7 +669,7 @@ def _merge_defaults(cfg, defaults):
 
 def _migrate_atom_config(cfg):
     """Frühere Version: EIN "atom"-Key mit einer einzigen Board-Verbindung
-    - jetzt "atom_boards", eine Liste (Phase C, siehe HANDOFF.md - Nutzer
+    - jetzt "atom_boards", eine Liste (Phase C - Nutzer
     hat inzwischen ein zweites physisches Atom-Relais-Board). Reine No-Op,
     sobald einmal migriert (dann gibt es "atom" nicht mehr, nur noch
     "atom_boards")."""
@@ -556,8 +689,7 @@ def _migrate_atom_config(cfg):
 def _migrate_atom_switches_to_relay_pairs(cfg):
     """Frühere Version: Licht/Steckdose waren zwei GETRENNTE ha_switch-
     Widgets (jeweils backend="atom", eigener relay_id) - jetzt EIN
-    "relay_pair"-Widget pro physischem Atom-Board (Phase C, siehe
-    HANDOFF.md). Führt gefundene Alt-Widgets zu GENAU EINEM relay_pair-
+    "relay_pair"-Widget pro physischem Atom-Board (Phase C). Führt gefundene Alt-Widgets zu GENAU EINEM relay_pair-
     Widget zusammen (board_index=0, da es vorher nur ein einziges Board
     gab), unter Beibehaltung selbst vergebener Titel als "labels" und der
     Position/aktiviert-Status des ERSTEN (niedrigste relay_id) Alt-
@@ -576,7 +708,7 @@ def _migrate_atom_switches_to_relay_pairs(cfg):
     echte Alt-Daten zu migrieren, und die bereits migrierten "dashboards"
     mit einer leeren Neu-Migration überschrieben (dabei gingen alle
     nutzereigenen Widgets verloren, nur die Katalog-Standardwidgets kamen
-    zurück) - beim Testen aufgefallen, siehe HANDOFF.md-Empfehlung, jede
+    zurück) - beim Testen aufgefallen-Empfehlung, jede
     Migration auf Idempotenz zu prüfen."""
     widgets = cfg.get("screens", {}).get("dashboard", {}).get("widgets", [])
     legacy_widgets = [w for w in widgets if w.get("type") == "ha_switch" and w.get("backend") == "atom"]
@@ -636,6 +768,43 @@ def _migrate_dashboard_profiles(cfg):
     profile2["name"] = "Dashboard 2"
     screens["dashboards"] = [profile1, profile2]
     screens.setdefault("active_dashboard_id", "dashboard1")
+
+
+def _migrate_missing_dashboards(cfg):
+    """Hängt alle Standard-Profile aus DEFAULTS an, deren id in der
+    gespeicherten config.json noch fehlt (z.B. "dashboard4" auf einem Gerät,
+    das bisher nur 3 Profile gespeichert hat). Rein additiv und idempotent -
+    vorhandene Profile bleiben unangetastet."""
+    profiles = cfg.setdefault("screens", {}).setdefault("dashboards", [])
+    existing = set(p.get("id") for p in profiles)
+    for default_profile in DEFAULTS["screens"]["dashboards"]:
+        if default_profile.get("id") not in existing:
+            profiles.append(json.loads(json.dumps(default_profile)))
+
+
+def _migrate_dashboard3(cfg):
+    """Drittes Dashboard-Profil (Nutzerwunsch) - für ein
+    Gerät, das schon eine config.json mit genau den früher üblichen 2
+    Profilen gespeichert hat, kommt "dashboard3" NICHT automatisch über
+    _merge_defaults() hinzu (das mischt nur fehlende TOP-LEVEL-Keys ein,
+    "screens.dashboards" existiert auf so einem Gerät ja bereits als
+    2-elementige Liste, siehe _migrate_widget_fields()-Docstring für das
+    allgemeine Problem). Läuft NACH _migrate_dashboard_profiles() (die
+    baut "dashboards" ggf. erst aus der uralten Einzel-Struktur auf) und
+    VOR _migrate_widget_fields() (die den Katalog-Inhalt jedes einzelnen
+    Profils auffüllt - auch eines frisch hier angehängten). Rein additiv:
+    bereits vorhandene Profile (auch ein vom Nutzer selbst angelegtes mit
+    einer anderen id als "dashboard3") bleiben unangetastet, idempotent."""
+    profiles = cfg.setdefault("screens", {}).setdefault("dashboards", [])
+    if any(p.get("id") == "dashboard3" for p in profiles):
+        return
+    if len(profiles) >= 3:
+        return  # Nutzer hat schon ein drittes, anders benanntes Profil
+    default_profile = next(
+        (p for p in DEFAULTS["screens"]["dashboards"] if p.get("id") == "dashboard3"), None)
+    if default_profile is None:
+        return
+    profiles.append(json.loads(json.dumps(default_profile)))
 
 
 def _migrate_widget_fields(cfg):

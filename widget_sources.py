@@ -1,7 +1,7 @@
 """
 Direkte API-Anbindungen für die Magic-Mirror-Widgets - ersetzt den
 früheren Umweg über einen separaten Flask-Proxy-Server (siehe
-api_client.py-Historie/HANDOFF.md: kein solcher Server mehr geplant,
+api_client.py-Historie: kein solcher Server mehr geplant,
 alles läuft möglichst autark direkt auf dem Tab5). 1:1 portiert aus dem
 vom Nutzer bereitgestellten Core2-MiniDash-Referenzprojekt (widgets.py) -
 dieselben kostenlosen, KEY-LOSEN APIs (Ausnahme: DEFCON braucht einen
@@ -673,10 +673,194 @@ def fetch_climate_ext(widget_cfg):
         msg = bme.get("msg") or iaq.get("msg")
         if not ok and temp_c is None:
             msg = msg or "Sensor am externen Gerät nicht verfügbar"
+        # Zusatzfelder für /api/data (Core2-SensorHub-Format, siehe api_data.py)
         return {"ok": ok, "msg": msg, "temp_c": temp_c, "humidity": humidity,
-                "pressure_hpa": pressure_hpa, "iaq_score": iaq_score}
+                "pressure_hpa": pressure_hpa, "iaq_score": iaq_score,
+                "gas_ohm": bme.get("gas"), "gas_seq": bme.get("gas_seq"),
+                "iaq_ok": iaq.get("ok", True), "iaq_confidence": iaq.get("confidence"),
+                "iaq_mode": iaq.get("mode"), "device_name": data.get("device_name"),
+                "mem_free": data.get("mem_free"), "sensor_error": data.get("sensor_error")}
     except Exception as e:
         return {"ok": False, "msg": "Externes Raumklima nicht erreichbar: %s" % e}
+
+
+# ---------------------------------------------------------------------
+# WLED-Lichtsteuerung (Nutzerwunsch: ein Dashboard-Widget mit Farbrad +
+# Helligkeit, das ALLE konfigurierten WLED-ESP32 synchron steuert, siehe
+# widget_catalog.py::_build_wled_light()) - WLED beantwortet unter
+# "<base_url>/json/state" seinen eigenen Zustand (GET) bzw. nimmt dort
+# per POST Befehle an ({"on":bool, "bri":0-255, "seg":[{"col":[[r,g,b]]}]},
+# siehe https://kno.wled.ge/interfaces/json-api/). "devices" ist die Liste
+# aus config.py DEFAULTS["wled_lights"]["devices"] (main.py liest sie
+# einmal beim Boot ein, siehe dortigen Kommentar).
+# ---------------------------------------------------------------------
+def _normalize_wled_base_url(raw):
+    """AUDIT-FIX: NIRGENDS im Projekt wird ein fehlendes URL-Schema
+    ergänzt (geprüft per grep über alle base_url-Stellen) - wer im
+    /system-Feld "WLED n - Adresse" nur die reine IP eintippt (z.B.
+    "192.168.1.40" statt "http://192.168.1.40", wie es das Hinweis-Feld
+    über der Tabelle zwar empfiehlt, aber kein Platzhalter direkt am
+    Feld erzwingt), bekommt von requests.get()/.post() sofort einen
+    Fehler ("invalid URL"/fehlendes Schema) - synchron und dauerhaft,
+    unabhängig von WLAN-Zustand oder Backoff-Timing. Das passt exakt zum
+    gemeldeten Symptom ("IP-Adresse stimmt, trotzdem nie erreichbar").
+    Deshalb hier zusätzlich defensiv normalisieren, statt sich nur auf
+    die Nutzereingabe zu verlassen."""
+    base_url = (raw or "").strip().rstrip("/")
+    if base_url and "://" not in base_url:
+        base_url = "http://" + base_url
+    return base_url
+
+
+def fetch_wled_state(devices):
+    """Liest den Zustand des ERSTEN aktivierten Geräts als Referenz für
+    die Widget-Anzeige (Farbrad-Position/Helligkeitsregler/Schalter) -
+    bei "alle synchron" reicht ein Gerät als Quelle, alle bekommen ja
+    ohnehin denselben Befehl. Geräte ohne "base_url"/"enabled" werden
+    übersprungen; ist keins übrig, gilt die Quelle als nicht konfiguriert
+    (dieselbe Prüfung wie bei den externen Klimasensoren)."""
+    for dev in devices or []:
+        base_url = _normalize_wled_base_url(dev.get("base_url"))
+        if not (dev.get("enabled") and base_url):
+            continue
+        try:
+            data = _get_json(base_url + "/json/state", timeout=6)
+            seg = (data.get("seg") or [{}])[0]
+            col = (seg.get("col") or [[255, 255, 255]])[0]
+            return {"ok": True, "on": bool(data.get("on")), "bri": data.get("bri", 128),
+                    "r": col[0], "g": col[1], "b": col[2]}
+        except Exception as e:
+            return {"ok": False, "msg": "WLED nicht erreichbar: %s" % e}
+    return {"ok": False, "msg": "Kein WLED-Gerät konfiguriert/aktiviert"}
+
+
+def set_wled_state(devices, on=None, bri=None, rgb=None):
+    """Schickt denselben Befehl an ALLE aktivierten Geräte (Nutzerwunsch:
+    "alle synchron") - best effort: ein einzelnes nicht erreichbares
+    Gerät wird übersprungen, damit es die übrigen nicht blockiert. Läuft
+    im Hintergrund-Thread (siehe widget_catalog.py::_wled_send_desired()),
+    macht selbst KEINEN LVGL-Zugriff."""
+    payload = {}
+    if on is not None:
+        payload["on"] = bool(on)
+    if bri is not None:
+        payload["bri"] = max(0, min(255, int(bri)))
+    if rgb is not None:
+        r, g, b = rgb
+        payload["seg"] = [{"col": [[int(r), int(g), int(b)]]}]
+    if not payload:
+        return {"ok": False, "msg": "Kein Befehl"}
+    total = 0
+    ok_count = 0
+    last_err = None
+    for dev in devices or []:
+        base_url = _normalize_wled_base_url(dev.get("base_url"))
+        if not (dev.get("enabled") and base_url):
+            continue
+        total += 1
+        try:
+            r = requests.post(base_url + "/json/state", json=payload, timeout=6)
+            try:
+                r.close()
+            except Exception:
+                pass
+            ok_count += 1
+        except Exception as e:
+            last_err = e
+    if total == 0:
+        return {"ok": False, "msg": "Kein WLED-Gerät konfiguriert/aktiviert"}
+    if ok_count == 0:
+        return {"ok": False, "msg": "Kein WLED-Gerät erreichbar: %s" % last_err}
+    if ok_count < total:
+        return {"ok": True, "msg": "%d/%d Geräte erreicht" % (ok_count, total)}
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------
+# Server-Status (Docker-Container, z.B. der eigene DEFCON/Crypto-Report-
+# Assistant) - AUDIT-FIX ("Docker-Widget-Problem"):
+# dieses Widget war die letzte übriggebliebene Ausnahme, die noch über
+# die frühere geteilte Magic-Mirror-Server-Anbindung lief (self.api, ein
+# api_client.ApiClient auf cfg["server"]["base_url"]/["enabled"] - siehe
+# widget_catalog.py-Historie). "server.enabled" ist per Standard AUS
+# (siehe config.py DEFAULTS-Docstring), UND diese globale Sektion wird von
+# keinem anderen Widget mehr benutzt (alle übrigen wurden längst auf
+# direkte Abrufe wie die hier im Modul umgestellt) - ohne die separate,
+# leicht übersehene Aktivierung in /system blieb die Kachel deshalb
+# dauerhaft auf "nicht verfügbar" stehen, ohne dass die Widget-eigene
+# Konfiguration selbst einen Hinweis darauf gegeben hätte. Jetzt: eigene
+# "base_url" direkt am Widget (wie beim Computer-Status-Widget/
+# fetch_pc_status oben/unten), IMMER aktiv, sobald eine Adresse eingetragen
+# ist - keine zusätzliche, separate "enabled"-Schaltfläche mehr nötig.
+# Erwartet unter "<base_url>/api/server-status" ein JSON im Format
+# {"ok": true, "running": <int>, "total": <int>,
+#  "containers": [{"name": str, "status": str}, ...]}.
+# ---------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# DC-Monitor (Micro-Datacenter-Überwachung mit KI-Kurzfassung) - kompakte
+# Widget-API "GET <base_url>/api/widget" (Schema "dc-monitor.widget/1").
+# ?ascii=1: Umlaute umschreiben (die Tab5-Schriften können keine),
+# ?fields=...: nur die Felder, die das Widget wirklich anzeigt (kleinere
+# Antwort, weniger RAM). Der Server liefert laut Doku nie einen leeren
+# Text: ist die KI aus/nicht erreichbar, erzeugt er die Sätze regelbasiert.
+# ---------------------------------------------------------------------------
+_DC_MONITOR_FIELDS = "level,status_text,headline,summary,health,summary_source,summary_age_s,rack"
+
+
+def dc_monitor_url(widget_cfg):
+    """Vollständige Abruf-URL oder None (keine Adresse eingetragen)."""
+    base_url = _normalize_wled_base_url(widget_cfg.get("base_url"))
+    if not base_url:
+        return None
+    return "%s/api/widget?ascii=1&fields=%s" % (base_url, _DC_MONITOR_FIELDS)
+
+
+def parse_dc_monitor(data):
+    """Antwort von /api/widget -> Anzeige-dict (gemeinsam für den Abruf im
+    Hintergrund-Thread und den direkten Abruf im Access-Point-Modus)."""
+    if not isinstance(data, dict):
+        return {"ok": False, "msg": "Unerwartetes Antwortformat"}
+    try:
+        level = int(data.get("level") or 0)
+    except (TypeError, ValueError):
+        level = 0
+    return {
+        "ok": True,
+        "level": max(0, min(3, level)),
+        "status_text": to_ascii(data.get("status_text") or ""),
+        "headline": to_ascii(data.get("headline") or ""),
+        "summary": to_ascii(data.get("summary") or ""),
+        "health": data.get("health"),
+        "summary_source": data.get("summary_source"),
+        "summary_age_s": data.get("summary_age_s"),
+        "rack": to_ascii(data.get("rack") or ""),
+    }
+
+
+def fetch_dc_monitor(widget_cfg):
+    """widget_cfg braucht "base_url" (z.B. "http://192.168.1.10:5036")."""
+    url = dc_monitor_url(widget_cfg)
+    if not url:
+        return {"ok": False, "msg": "Keine Server-Adresse konfiguriert"}
+    try:
+        return parse_dc_monitor(_get_json(url, timeout=8))
+    except Exception as e:
+        return {"ok": False, "msg": "DC-Monitor nicht erreichbar: %s" % e}
+
+
+def fetch_server_status(widget_cfg):
+    base_url = (widget_cfg.get("base_url") or "").strip()
+    if not base_url:
+        return {"ok": False, "msg": "Keine IP-Adresse konfiguriert"}
+    url = base_url.rstrip("/") + "/api/server-status"
+    try:
+        data = _get_json(url, timeout=8)
+        if not isinstance(data, dict):
+            return {"ok": False, "msg": "Unerwartetes Antwortformat"}
+        data.setdefault("ok", True)
+        return data
+    except Exception as e:
+        return {"ok": False, "msg": "Server-Status nicht erreichbar: %s" % e}
 
 
 # ---------------------------------------------------------------------

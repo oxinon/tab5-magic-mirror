@@ -137,6 +137,22 @@ class LocalBME688Source:
         self._init_error = None
         self._last_scan_ms = None
         self._available_cached = False
+        # AUDIT-FIX 2.0 (Verdacht: "Lokal" liefert dauerhaft ok=False, ohne
+        # dass main.py/local_sensor_log_task() je eine Exception meldet -
+        # genau das Bild, das entsteht, wenn is_available() den Sensor
+        # unter der angenommenen Adresse schlicht nicht findet). Der
+        # Modul-Kommentar zu BME688_I2C_ADDR sagt es selbst: "0x77 oder
+        # 0x76, je nach SDO-Pin - beim Anschluss prüfen" - dieses Prüfen
+        # ist bisher nie passiert, `addr` wird beim Aufruf in main.py nicht
+        # gesetzt, bleibt also immer beim Default 0x77. Jetzt wird bei
+        # jedem (durch RECHECK_INTERVAL_MS gedrosselten) Scan zusätzlich
+        # die jeweils ANDERE Standardadresse probiert, falls die erste
+        # nicht antwortet - kostet im Erfolgsfall nichts extra (die
+        # richtige Adresse wird gefunden und in self.addr übernommen,
+        # danach probiert is_available() nur noch die), und im
+        # "wirklich nicht angeschlossen"-Fall nur einen zusätzlichen
+        # I2C-Zugriff alle RECHECK_INTERVAL_MS (30s) - kein spürbarer Preis.
+        self._addr_candidates = [addr] + [a for a in (0x76, 0x77) if a != addr]
         # Korrekturfaktoren wie im Core2-Referenzprojekt (dort
         # config.py "offsets": {"temp_bme680", "humidity", "pressure"}) -
         # additiv auf den Rohwert angewendet, siehe read() unten. Bewusst
@@ -145,10 +161,16 @@ class LocalBME688Source:
         # eine neue Kalibrierung sofort beim nächsten read() wirkt, ohne
         # dass main.py diesen Sensor-Quellen-Objekt neu bauen müsste.
         self.offsets = offsets if offsets is not None else {}
+        # Letzter gültiger IAQ-Wert - wird weiter angezeigt, wenn eine
+        # einzelne Gasmessung ungültig ist (siehe read()).
+        self._last_iaq = None
+        self._gas_invalid_logged_ms = None
 
         iaq_cfg = iaq_cfg or {}
         self.iaq_tracker = IAQTracker(
             mode=iaq_cfg.get("baseline_mode", "fixed"),
+            hum_baseline=iaq_cfg.get("hum_baseline", 40.0),
+            hum_weight=iaq_cfg.get("hum_weight", 0.25),
             burn_in_readings=iaq_cfg.get("burn_in_readings", 10),
             tau_up_h=iaq_cfg.get("tau_up_h", 1.0),
             tau_down_h=iaq_cfg.get("tau_down_h", 24.0),
@@ -178,17 +200,35 @@ class LocalBME688Source:
             return self._available_cached
 
         self._last_scan_ms = now
-        try:
-            # writeto() mit leerem Payload statt scan() - siehe
-            # accelerometer.py::LocalAccelSource.is_available() für die
-            # ausführliche Begründung (nur 1 Adresse statt ~112).
-            self.i2c.writeto(self.addr, b"")
-        except OSError:
+
+        # AUDIT-FIX 2.0 (siehe __init__-Kommentar zu _addr_candidates) -
+        # solange noch kein Treiber steht, ALLE bekannten Adressen probieren
+        # (0x77 zuerst, dann 0x76, bzw. umgekehrt falls addr=0x76 übergeben
+        # wurde) statt blind bei self.addr zu bleiben. Sobald eine Adresse
+        # antwortet, wird sie als self.addr übernommen - ab dann verhält
+        # sich alles wie vorher (nur noch EIN writeto() pro Scan).
+        candidates = [self.addr] if self._driver is not None else self._addr_candidates
+        found_addr = None
+        for addr in candidates:
+            try:
+                # writeto() mit leerem Payload statt scan() - siehe
+                # accelerometer.py::LocalAccelSource.is_available() für die
+                # ausführliche Begründung (nur 1 Adresse statt ~112).
+                self.i2c.writeto(addr, b"")
+                found_addr = addr
+                break
+            except OSError:
+                continue
+            except Exception:
+                continue
+
+        if found_addr is None:
             self._available_cached = False
             return False
-        except Exception:
-            self._available_cached = False
-            return False
+        if found_addr != self.addr:
+            print("LocalBME688Source: Sensor unter I2C-Adresse 0x%02x gefunden "
+                  "(nicht der angenommene Default) - uebernehme diese Adresse." % found_addr)
+            self.addr = found_addr
 
         if self._driver is None and self._init_error is None:
             try:
@@ -223,11 +263,37 @@ class LocalBME688Source:
         # Korrekturfaktoren additiv anwenden (siehe __init__-Docstring) -
         # NACH dem Rohwert-Lesen, aber VOR der IAQ-Berechnung, damit ein
         # korrigierter Feuchte-Wert auch in die IAQ-Baseline einfließt.
-        t += self.offsets.get("temp_c", 0.0)
-        h += self.offsets.get("humidity", 0.0)
-        p += self.offsets.get("pressure_hpa", 0.0)
+        if t is not None:
+            t += self.offsets.get("temp_c", 0.0)
+        if h is not None:
+            h += self.offsets.get("humidity", 0.0)
+        if p is not None:
+            p += self.offsets.get("pressure_hpa", 0.0)
+        if t is None and h is None and p is None:
+            return SensorReading(source="local", ok=False, msg="BME688 lieferte keine Messwerte")
 
-        iaq = self.iaq_tracker.update(gas, h)
+        # BUGFIX (Log: "TypeError: unsupported types for __lt__: 'NoneType',
+        # 'int'" in iaq_tracker.update()): der Treiber liefert gas=None, wenn
+        # eine einzelne Gasmessung ungültig ist (Heizplatte nicht stabil /
+        # Messung nicht fertig). Das riss bisher die KOMPLETTE Messung mit -
+        # local_sensor_log_task() übersprang den Zyklus, Temperatur/Feuchte/
+        # Druck kamen nicht mehr in den Verlauf und die Diagramme blieben
+        # stehen. Jetzt: ungültige Gasmessung -> IAQ-Berechnung für diesen
+        # einen Zyklus auslassen (letzter IAQ-Wert bleibt stehen), alle
+        # anderen Werte laufen normal weiter.
+        iaq = self._last_iaq
+        if gas is not None and h is not None:
+            try:
+                iaq = self.iaq_tracker.update(gas, h)
+                self._last_iaq = iaq
+            except Exception as e:
+                print("LocalBME688Source: IAQ-Berechnung übersprungen:", e)
+        else:
+            now = _ticks_ms()
+            if self._gas_invalid_logged_ms is None or _ticks_diff(now, self._gas_invalid_logged_ms) >= 300000:
+                self._gas_invalid_logged_ms = now
+                print("LocalBME688Source: ungültige Gasmessung (gas=None) - IAQ bleibt beim letzten Wert, "
+                      "Temperatur/Feuchte/Druck laufen weiter (Meldung max. alle 5 min)")
         return SensorReading(
             temp_c=t, humidity=h, pressure_hpa=p, gas_ohm=gas,
             iaq_score=iaq, iaq_confidence=self.iaq_tracker.confidence(),

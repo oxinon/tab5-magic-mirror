@@ -14,16 +14,18 @@ function updateSwitchStatus() {
         const stateEl = row.querySelector('.state');
         const checkbox = row.querySelector('input[type=checkbox]');
         if (!status.ok) {
-          stateEl.textContent = status.msg || 'nicht erreichbar';
+          stateEl.innerHTML = '<span class="pill warn"><i>!</i>' + escHtml(status.msg || 'nicht erreichbar') + '</span>';
           return;
         }
         const isOn = !!status['relay' + relay + '_state'];
         checkbox.checked = isOn;
-        stateEl.textContent = isOn ? 'AN' : 'AUS';
+        // Symbol + Text, nie nur Farbe (gemeinsames Design v5).
+        stateEl.innerHTML = isOn ? '<span class="pill ok"><i>\u2713</i>AN</span>'
+                                 : '<span class="pill"><i>\u2013</i>AUS</span>';
       });
     }).catch(() => {
       document.querySelectorAll('.switch-row[data-board="' + board + '"] .state').forEach(
-        el => el.textContent = 'Gerät nicht erreichbar');
+        el => el.innerHTML = '<span class="pill bad"><i>\u00d7</i>Gerät nicht erreichbar</span>');
     }));
   }
   return Promise.all(requests);

@@ -48,7 +48,14 @@ def _early_wifi_start():
         _boot_log("Fruehstart: Start")
         import ujson
         with open("/flash/config.json") as f:
-            wifi_cfg = ujson.load(f).get("wifi", {})
+            _early_cfg = ujson.load(f)
+        wifi_cfg = _early_cfg.get("wifi", {})
+        _net = _early_cfg.get("network", {}) or {}
+        if ((_net.get("sensor_ap", {}) or {}).get("mode") == "lan"
+                and (_net.get("lan", {}) or {}).get("enabled")):
+            # Heimnetz über LAN, WLAN nur als Sensor-AP -> kein WLAN-Frühstart
+            _boot_log("Fruehstart: uebersprungen (Sensor-AP mit LAN)")
+            return
         _boot_log("Fruehstart: config.json gelesen")
         import wifi_manager   # erzeugt die beiden WLAN-Objekte (Chip-Initialisierung)
         _boot_log("Fruehstart: wifi_manager importiert")
@@ -72,6 +79,11 @@ import i18n
 import ntp_clock
 import widget_sources
 import fetch_worker
+import net_config
+import perf
+import live_stats
+import sensor_hub
+import api_data
 _boot_log("Basis-Module importiert")
 # Hintergrund-Worker EINMAL jetzt anlegen (solange der Speicher noch nicht fragmentiert ist) und
 # dauerhaft weiterverwenden. Frueher wurde fuer jeden Abruf ein neuer Thread gestartet - ueber
@@ -81,13 +93,14 @@ _boot_log("Thread-Pool: %d Worker" % fetch_worker.start_pool())
 from sensors.air_quality import SensorManager, LocalBME688Source, RemoteSensorSource, SensorReading
 from sensors.accelerometer import LocalAccelSource
 from sensors.microphone import LocalMicSource, MicReading
-from sensors.history import SensorHistory
-from sensors.sd_logger import SDLogger
-from sensors.sd_reader import SDReader
+from sensors.noise_bands import BandAnalyzer
+from sensors.history import TieredHistory
 _boot_log("Sensor-Module importiert")
 
 from screens.dashboard import DashboardScreen
-from screens.sensor_history_screen import SensorHistoryScreen
+import screens.widget_catalog as widget_catalog
+# Access-Point-Modus: DC-Monitor & Co. direkt abfragen (siehe widget_catalog.local_only_mode)
+widget_catalog.local_only_mode = lambda: not _network_available
 from burger_menu import BurgerMenu
 _boot_log("Screens/Menü importiert")
 
@@ -140,7 +153,7 @@ ntp_clock.set_general(cfg.get("general", {}))
 # Pins jetzt mit hoher Sicherheit stimmen und PORT.A für nichts anderes
 # genutzt wird (anders als die alten 21/22). Bei erneuten Problemen (z.B.
 # Display geht wieder aus) hier zuerst wieder auf True setzen, um I2C als
-# Ursache aus- oder einzugrenzen - siehe HANDOFF.md für die Debug-Historie.
+# Ursache aus- oder einzugrenzen.
 # ---------------------------------------------------------------------------
 DEBUG_SKIP_I2C_BUS = False
 
@@ -160,20 +173,8 @@ else:
 # die Tab5 hat ggf. eine eigene Hilfsfunktion dafür in ihrem BSP-Paket).
 # ---------------------------------------------------------------------------
 _boot_log("I2C-Bus initialisiert")
-sd_logging_cfg = cfg["sd_logging"]
-sd_logger = None
-sd_reader = None
-try:
-    # TODO: durch den echten Tab5-SD-Mount ersetzen, sobald bekannt
-    import uos
-    # uos.mount(SDCard(...), "/sd")
-    if sd_logging_cfg.get("enabled", True):
-        sd_logger = SDLogger(base_path=sd_logging_cfg["base_path"],
-                              flush_every=sd_logging_cfg["flush_every"])
-    sd_reader = SDReader(base_path=sd_logging_cfg["base_path"])
-except Exception as e:
-    print("SD-Karte nicht verfügbar, Logging bleibt deaktiviert:", e)
-_boot_log("SD-Logger/-Reader erstellt")
+# Messwerte werden NUR im RAM gehalten (TieredHistory, max. 6 h) - kein
+# SD-Karten-Logging mehr.
 
 # ---------------------------------------------------------------------------
 # Sensoren initialisieren
@@ -196,10 +197,13 @@ api = api_client.ApiClient(cfg["server"]["base_url"])
 # (config.py-Default), da kein separater Magic-Mirror-Server geplant ist.
 api.enabled = cfg["server"].get("enabled", False)
 remote_air = RemoteSensorSource(api)
+# Messtakt des lokalen Sensors (10 s, wie die externen Sensoren) - getrennt vom
+# allgemeinen poll_interval_s (Dashboard/Online-Widgets, 20 s)
+LOCAL_INTERVAL_S = max(5, int(room_sensor_cfg.get("local_interval_s", room_sensor_cfg["poll_interval_s"])))
 local_air = LocalBME688Source(
     i2c=_sensor_i2c,
     iaq_cfg=cfg["iaq"],
-    sample_interval_s=float(room_sensor_cfg["poll_interval_s"]),
+    sample_interval_s=float(LOCAL_INTERVAL_S),
     offsets=room_sensor_cfg.get("offsets", {}),
 )
 air_sensor_manager = SensorManager(
@@ -269,25 +273,66 @@ mic_source = LocalMicSource(i2s=None, sample_window=mic_cfg["sample_window"])
 # Waehrend der Alarmton laeuft, NICHT aufnehmen (M5.Speaker.end() im Mic-Read
 # wuerde den Ton abschneiden - Mic und Speaker teilen sich die Audio-Hardware).
 mic_source.skip_if = lambda: _alarm_playing
+# Frequenzbänder nur berechnen, wenn ein Widget sie gerade zeigt (Equalizer,
+# Balken im Lärmpegel-Widget) - sonst sparen wir die teuerste Rechnung.
+mic_source.bands_wanted = lambda: (dashboard_screen is not None
+                                   and dashboard_screen.needs_mic_bands())
+HUB_ENABLED = bool(cfg.get("sensor_hub", {}).get("enabled"))
+HUB_MARKER = "hub"
+_noise_cfg = cfg.get("sensor_hub", {}).get("noise", {})
+try:
+    mic_source.cal_offset_db = float(_noise_cfg.get("calibration_offset_db", 100.0))
+except (TypeError, ValueError):
+    pass
+# Core2-kompatible Bänder in dB für /api/data - nur alle 10 s und in
+# Häppchen berechnet (siehe LocalMicSource.read_async)
+mic_source.band_analyzer = BandAnalyzer(sample_rate=16000, num_samples=mic_cfg["sample_window"])
+mic_source.band_analyzer.perf_add = perf.add
+mic_source.perf_add = perf.add
 
-history = SensorHistory(max_len=room_sensor_cfg["history_max_points"])
-# Grober Langzeit-Verlauf im RAM: 1 Punkt alle HISTORY_LONG_STEP_S Sekunden,
-# 288 Punkte = 24h. Die feine `history` deckt bei history_max_points=288 und
-# 20s-Takt nur ~96 Minuten ab - ohne (funktionierende) SD-Karte zeigten
-# "Letzte 3 Stunden"/"Gesamter Verlauf" im Sensor-Screen deshalb dasselbe.
-HISTORY_LONG_STEP_S = 300
-history_long = SensorHistory(max_len=288)
+# Verlauf NUR im RAM und nur so viel, wie die Diagramm-Widgets brauchen
+# (höchstens 6 h): jeder Messwert der letzten ~65 min, davor ein 3-Minuten-
+# Mittelwert bis 6 h zurück - siehe sensors/history.py::TieredHistory.
+# Gespeichert werden nur diese Messgrößen:
+HISTORY_KEYS = ("temp_c", "humidity", "pressure_hpa", "iaq_score", "sound_db")
+history = TieredHistory(keys=HISTORY_KEYS)
+history_long = None   # früher grober 5-Minuten-Verlauf - steckt jetzt in history
 
 # ---------------------------------------------------------------------------
-# Bis zu 2 externe Core2-MiniDash-BME688-Sensoren (Phase A, siehe
-# HANDOFF.md) - jeweils ein eigener In-RAM-Ringpuffer, analog zu `history`
+# Bis zu 2 externe Core2-MiniDash-BME688-Sensoren (Phase A)
+# - jeweils ein eigener In-RAM-Ringpuffer, analog zu `history`
 # oben, aber gefuellt von external_sensor_log_task() (siehe unten) statt
 # von local_sensor_log_task(). Nur die ersten 2 Eintraege aus der Config
 # werden beruecksichtigt, auch falls dort versehentlich mehr stehen.
 # ---------------------------------------------------------------------------
-external_sources_cfg = room_sensor_cfg.get("external_sources", [])[:2]
-external_histories = [SensorHistory(max_len=room_sensor_cfg["history_max_points"])
-                       for _ in external_sources_cfg]
+external_sources_cfg = [dict(s) for s in room_sensor_cfg.get("external_sources", [])[:2]]
+# Sensor-Hub (sensor_hub.py): Extern 1/2 kommen direkt von den NanoC6 statt
+# über eine eigene Adresse. Markierung "hub" nur in dieser Kopie (nicht in
+# config.json) - so gelten die Quellen überall als konfiguriert, und
+# external_sensor_log_task() liest sie aus dem Hub statt per HTTP.
+if HUB_ENABLED:
+    while len(external_sources_cfg) < 2:
+        external_sources_cfg.append({"name": "Extern %d" % (len(external_sources_cfg) + 1), "enabled": True})
+    for _src in external_sources_cfg:
+        _src["base_url"] = HUB_MARKER
+        _src["enabled"] = True   # Slot 1/2 des Hubs sind immer Extern 1/2
+external_histories = [TieredHistory(keys=HISTORY_KEYS[:4]) for _ in external_sources_cfg]
+# Differenzdruck Extern 1 - Extern 2 als ROHWERT in Pa (ohne Nullabgleich
+# und Umkehrung) - das Differenzdruck-Widget wendet Nullpunkt/Umkehrung aus
+# /sensors beim Zeichnen an, ein neuer Nullabgleich wirkt damit sofort auf
+# den ganzen angezeigten Verlauf. Siehe _record_pressure_diff().
+diff_history = TieredHistory(keys=("raw_pa",))
+DIFF_MAX_SKEW_S = 120   # beide Messungen dürfen höchstens so weit auseinanderliegen
+widget_catalog.diff_history = diff_history
+
+# ---------------------------------------------------------------------------
+# WLED-Lichtsteuerung (Nutzerwunsch: ein Widget, ALLE konfigurierten WLED-
+# Geräte synchron, siehe config.py DEFAULTS["wled_lights"] und
+# widget_catalog.py::_build_wled_light()) - wie external_sources_cfg oben
+# nur EINMAL beim Boot eingelesen; eine Änderung der Geräteliste über das
+# Web-UI wirkt daher erst nach einem Neustart.
+# ---------------------------------------------------------------------------
+wled_devices_cfg = cfg.get("wled_lights", {}).get("devices", [])
 
 # ---------------------------------------------------------------------------
 # Home Assistant Client (Room Dashboard, siehe screens/room_dashboard.py)
@@ -301,7 +346,7 @@ ha = ha_client.HomeAssistantClient(ha_cfg["base_url"], ha_cfg["token"])
 ha.enabled = ha_cfg.get("enabled", False)
 
 # ---------------------------------------------------------------------------
-# Gepairte M5Stack-Atom-2-Relais-Boards (Phase C, siehe HANDOFF.md - der
+# Gepairte M5Stack-Atom-2-Relais-Boards (Phase C - der
 # Nutzer hat inzwischen ZWEI unabhängige physische Boards, je 2 Relais,
 # z.B. "Schreibtisch" und "Regal") - siehe atom_client.py. Liste statt
 # einer einzelnen Instanz; Index entspricht config.json "atom_boards"[i]
@@ -371,10 +416,9 @@ try:
     # gleichzeitig im Speicher zu halten (jeweils mit eigenem Framebuffer)
     # hat beim ersten Test zu einem weißen, eingefrorenen Display geführt
     # (vermutlich Speichererschöpfung) - stattdessen wird auf DERSELBEN
-    # Page zwischen Haupt-Dashboard und Sensor-Dashboard umgeschaltet,
-    # genau wie beim Live-Reload schon bewährt: alten Screen sauber
-    # abbauen (destroy() + page.clean()), neuen Screen aufbauen. Siehe
-    # _switch_to_dashboard()/_switch_to_sensor_screen() unten.
+    # Page zwischen den Dashboard-Profilen umgeschaltet, genau wie beim
+    # Live-Reload schon bewährt: alten Screen sauber abbauen (destroy() +
+    # page.clean()), neuen Screen aufbauen. Siehe _switch_to_dashboard() unten.
     page = m5ui.M5Page(bg_c=0x000000)
 
     burger_menu = BurgerMenu(
@@ -384,8 +428,7 @@ try:
         cfg_save=config.request_save,
         on_brightness_changed=_on_brightness_changed,
         switch_to_dashboard=lambda: _switch_to_dashboard(),
-        switch_to_sensor_screen=lambda: _switch_to_sensor_screen(),
-        # Multi-Dashboard-Feature (siehe HANDOFF.md/config.py "screens.
+        # Multi-Dashboard-Feature (siehe config.py "screens.
         # dashboards") - Funktion(profile_id), siehe _switch_dashboard_
         # profile() unten. get_dashboard_profiles liefert die aktuelle
         # Liste (id+name je Profil) frisch bei jedem Menü-Öffnen, damit
@@ -411,9 +454,18 @@ try:
             history=history,
             ha_client=ha,
             atom_clients=atom_clients,
-            sd_logger=sd_logger,
             parent=page,
             on_menu_pressed=burger_menu.open,
+            # Für die Diagramm-Widgets (Balken-/Liniendiagramm) - dieselben
+            # RAM-Ringpuffer wie /sensors und die Web-UI-Grafiken, siehe
+            # dashboard.py::DashboardScreen.__init__-Docstring.
+            history_long=history_long,
+            external_histories=external_histories,
+            external_sources_cfg=external_sources_cfg,
+            # WLED-Lichtsteuerung (Nutzerwunsch) - dieselbe geteilte
+            # Geräteliste für alle 3 Dashboards, siehe wled_devices_cfg
+            # oben/widget_catalog.py::_build_wled_light().
+            wled_devices=wled_devices_cfg,
         )
         web_server.relay_set_from_partner = dashboard_screen.set_relay_state
         web_server.get_widget_snapshot = dashboard_screen.get_snapshot
@@ -425,8 +477,7 @@ try:
         (Burger-Menü-Button "Dashboard 1"/"Dashboard 2" - ein Klick
         darauf soll das jeweilige Dashboard auch tatsächlich ZEIGEN, nicht
         nur die Auswahl für später vormerken). Persistiert die Wahl über
-        die debounced request_save() (Optimierungs-Backlog Punkt 3, siehe
-        HANDOFF.md).
+        die debounced request_save() (Optimierungs-Backlog Punkt 3).
 
         BUGFIX: hier stand vorher "nur neu aufbauen, wenn dashboard_screen
         bereits sichtbar ist" - das hat genau dann NICHTS getan, wenn man
@@ -442,29 +493,22 @@ try:
         _switch_to_dashboard()
 
     def _switch_to_dashboard():
-        global dashboard_screen, sensor_history_screen
+        global dashboard_screen
         # WICHTIG: auch dashboard_screen selbst abbauen, falls es schon
         # aktiv ist (z.B. Bürger-Menü geöffnet, während man schon auf dem
         # Dashboard war, und dann trotzdem auf "DASHBOARD" getippt) -
         # sonst bleibt dessen eigener Uhr-Timer aktiv und läuft nach dem
         # gleich folgenden page.clean() gegen bereits gelöschte Objekte
         # (LvReferenceError, komplettes Einfrieren inkl. stehender Uhr -
-        # genau das wurde gemeldet). Vorher wurde hier nur sensor_history_screen
-        # geprüft, nie der Fall "schon auf dem Ziel-Screen" selbst.
+        # genau das wurde gemeldet).
         if dashboard_screen is not None:
             try:
                 dashboard_screen.destroy()
             except Exception as e:
                 print("Dashboard-Cleanup fehlgeschlagen:", e)
             dashboard_screen = None
-        if sensor_history_screen is not None:
-            try:
-                sensor_history_screen.destroy()
-            except Exception as e:
-                print("Sensor-Dashboard-Cleanup fehlgeschlagen:", e)
-            sensor_history_screen = None
         page.clean()
-        # Optimierungs-Backlog Punkt 4 (siehe HANDOFF.md) - der alte
+        # Optimierungs-Backlog Punkt 4 - der alte
         # Screen ist gerade komplett abgebaut (destroy() + page.clean()
         # haben potenziell hunderte LVGL-Objekte freigegeben) - JETZT
         # aufräumen, BEVOR der neue Screen seinerseits wieder viele neue
@@ -474,36 +518,6 @@ try:
         gc.collect()
         _build_dashboard_screen()
 
-    def _switch_to_sensor_screen():
-        global dashboard_screen, sensor_history_screen
-        # Gleiches Prinzip wie oben: BEIDE möglichen aktuell aktiven
-        # Screens abbauen, nicht nur den "anderen" - falls man schon auf
-        # dem Sensor-Dashboard war und nochmal "SENSOR-DASHBOARD" tippt,
-        # hätte sonst dessen eigener Refresh-Timer denselben Effekt.
-        if dashboard_screen is not None:
-            try:
-                dashboard_screen.destroy()
-            except Exception as e:
-                print("Dashboard-Cleanup fehlgeschlagen:", e)
-            dashboard_screen = None
-        if sensor_history_screen is not None:
-            try:
-                sensor_history_screen.destroy()
-            except Exception as e:
-                print("Sensor-Dashboard-Cleanup fehlgeschlagen:", e)
-            sensor_history_screen = None
-        page.clean()
-        gc.collect()  # siehe Kommentar in _switch_to_dashboard() oben
-        sensor_history_screen = SensorHistoryScreen(
-            page,
-            history=history,
-            history_long=history_long,
-            sd_reader=sd_reader,
-            external_sources=list(zip(external_sources_cfg, external_histories)),
-            on_menu_pressed=burger_menu.open,
-        )
-
-    sensor_history_screen = None
     _boot_log("vor _build_dashboard_screen() (Widget-Aufbau)")
     _build_dashboard_screen()
     _boot_log("_build_dashboard_screen() fertig")
@@ -518,7 +532,6 @@ except Exception as e:
     sys.print_exception(e)  # vollständiger Traceback mit Zeilennummer, nicht nur str(e)
     dashboard_screen = None
     burger_menu = None
-    sensor_history_screen = None
     _HAS_DISPLAY = False
 
 
@@ -554,13 +567,17 @@ def _do_reload():
         return
 
     if dashboard_screen is None:
-        # Gerade ist das Sensor-Dashboard aktiv (siehe _switch_to_sensor_screen()
-        # in main()), nicht das Haupt-Dashboard - hier nichts umbauen,
-        # sonst würde mitten im sichtbaren Sensor-Screen unerwartet
-        # page.clean() aufgerufen. config.json ist ja schon gespeichert;
-        # sobald wieder zum Dashboard gewechselt wird, baut
-        # _build_dashboard_screen() ohnehin mit der frischen Konfiguration.
-        print("Live-Reload übersprungen (Sensor-Dashboard ist gerade aktiv).")
+        # Kein Dashboard aufgebaut (z.B. vorheriger Aufbau fehlgeschlagen) -
+        # dann direkt neu aufbauen statt nichts zu tun.
+        print("Live-Reload: kein Dashboard vorhanden, baue neu auf...")
+        cfg = config.load()
+        try:
+            page.clean()
+            gc.collect()
+            _build_dashboard_screen()
+        except Exception as e:
+            print("Live-Reload fehlgeschlagen:")
+            sys.print_exception(e)
         return
 
     print("Live-Reload: baue Dashboard neu auf...")
@@ -604,6 +621,79 @@ def _do_reload():
     # z.B. eine neu gespeicherte Helligkeit beim nächsten Öffnen stimmt.
     burger_menu.cfg = cfg
     print("Live-Reload abgeschlossen.")
+
+
+# ---------------------------------------------------------------------------
+# Auslastungs-Monitor (Nutzerfrage: "ist das Tab5 mit den Dashboards
+# überfordert?"). Misst, wie pünktlich die Haupt-Schleife ist: der Task
+# will alle 200 ms laufen - kommt er deutlich später dran, war der
+# Hauptthread (LVGL + asyncio + Web-Server teilen sich den) so lange
+# blockiert. Das ist die Verzögerung, die man als Ruckeln, träge Touch-
+# Reaktion oder "schedule queue full" bemerkt.
+#   max. Verzögerung < 100 ms  -> entspannt
+#   100-500 ms                 -> gelegentlich spürbar, aber ok
+#   > 500 ms (häufig)          -> überlastet
+# Ergebnis: alle 60s eine Zeile im Log + /api/load (Web-UI /system).
+# ---------------------------------------------------------------------------
+_load_info = {}
+LOAD_TICK_MS = 200
+
+
+async def load_monitor_task():
+    global _load_info
+    window_start = time.ticks_ms()
+    ticks = 0
+    lag_sum = 0
+    lag_max = 0
+    slow = 0          # Ticks mit > 100 ms Verspätung
+    very_slow = 0     # Ticks mit > 500 ms Verspätung
+    mem_min = None
+    last = time.ticks_ms()
+    while True:
+        await asyncio.sleep_ms(LOAD_TICK_MS)
+        now = time.ticks_ms()
+        lag = max(0, time.ticks_diff(now, last) - LOAD_TICK_MS)
+        last = now
+        ticks += 1
+        lag_sum += lag
+        if lag > lag_max:
+            lag_max = lag
+        if lag > 100:
+            slow += 1
+        if lag > 500:
+            very_slow += 1
+        if ticks % 25 == 0:  # ca. alle 5s Speicher mitnehmen
+            free = gc.mem_free()
+            mem_min = free if mem_min is None else min(mem_min, free)
+        if time.ticks_diff(now, window_start) >= 60000:
+            # Speicherbereinigung einmal pro Minute gezielt auslösen und
+            # messen - bei ~20 MB Heap kann eine (sonst zufällig mitten in
+            # einer Zeichen-/Messaktion ausgelöste) Bereinigung lange dauern.
+            t0 = perf.ticks_ms()
+            gc.collect()
+            perf.add("Speicherbereinigung (gc)", t0)
+            top = perf.take()
+            avg = lag_sum // ticks if ticks else 0
+            if very_slow > 5 or lag_max > 2000:
+                verdict = "ueberlastet"
+            elif slow > 15 or lag_max > 500:
+                verdict = "gut ausgelastet"
+            else:
+                verdict = "entspannt"
+            _load_info = {
+                "window_s": 60, "lag_avg_ms": avg, "lag_max_ms": lag_max,
+                "slow_ticks": slow, "very_slow_ticks": very_slow,
+                "mem_free_min": mem_min, "mem_free": gc.mem_free(),
+                "verdict": verdict, "ts": time.time(),
+                "top": top,
+            }
+            print("LAST 60s: %s | Verzoegerung avg %d ms, max %d ms | >100ms: %dx, >500ms: %dx | mem_free min %s"
+                  % (verdict, avg, lag_max, slow, very_slow, mem_min))
+            for t in top[:6]:
+                print("  %-30s %4dx  gesamt %6d ms  max %5d ms" % (t["name"], t["n"], t["total_ms"], t["max_ms"]))
+            window_start = now
+            ticks = lag_sum = lag_max = slow = very_slow = 0
+            mem_min = None
 
 
 async def reload_watcher_task():
@@ -680,6 +770,104 @@ async def _play_alarm(widget_cfg):
         _alarm_playing = False
 
 
+# Beschleunigung für /api/data (api_data.py, Core2-Format)
+_motion_api = {"ok": False, "x": None, "y": None, "z": None, "t_ms": None,
+               "events": 0, "last_event_ms": None}
+
+
+def _accel_xyz(reading):
+    """x/y/z in g aus einem Beschleunigungs-Messwert."""
+    for names in (("x", "y", "z"), ("ax", "ay", "az"), ("accel_x", "accel_y", "accel_z")):
+        vals = [getattr(reading, n, None) for n in names]
+        if None not in vals:
+            return vals
+    try:
+        d = reading.as_dict()
+    except Exception:
+        d = {}
+    for names in (("accel_x", "accel_y", "accel_z"), ("x", "y", "z"), ("ax", "ay", "az")):
+        vals = [d.get(n) for n in names]
+        if None not in vals:
+            return vals
+    return None
+
+
+def _record_motion(reading):
+    xyz = _accel_xyz(reading)
+    if xyz is None:
+        return
+    x, y, z = xyz
+    _motion_api.update({"ok": True, "x": x, "y": y, "z": z, "t_ms": time.ticks_ms()})
+    win = sensor_hub.window_s()   # 30-s-Fenster für /api/data (motion.window)
+    live_stats.stats("accel_dev_g", win).add(abs((x * x + y * y + z * z) ** 0.5 - 1.0))
+    live_stats.stats("vib_ratio", win).add((reading.quake or {}).get("ratio", 0.0))
+
+
+def _motion_for_api():
+    r = _latest_accel_reading
+    out = dict(_motion_api)
+    q = dict(getattr(r, "quake", None) or {}) if r is not None else {}
+    # sta/lta stehen nicht im Zustands-dict von quake_trigger.py, nur am Trigger
+    trig = getattr(accel_source, "trigger", None)
+    if trig is not None:
+        q["sta"] = round(trig.sta, 5)
+        q["lta"] = round(trig.lta, 5)
+    out["quake"] = q
+    out["alarm_active"] = bool(q.get("triggered")) or _alarm_playing
+    out["trigger_ratio"] = accel_widget_cfg.get("trigger_ratio", 3.0)
+    out["enabled"] = True
+    return out
+
+
+def _unix_time():
+    """Unix-Zeit (s) oder None, solange die Uhr nicht gestellt ist."""
+    if not ntp_clock.is_synced():
+        return None
+    t = int(time.time())
+    try:
+        if time.gmtime(0)[0] == 2000:   # MicroPython-Epoche 2000
+            t += 946684800
+    except Exception:
+        pass
+    return t
+
+
+_hub_booting = True
+
+
+def _system_for_api():
+    try:
+        ws = wifi_manager.status() or {}
+    except Exception:
+        ws = {}
+    ap = net_config.sensor_ap_status()
+    if SENSOR_AP_MODE == "lan" and ap.get("active"):
+        # wie beim Core2 im AP-Modus: WLAN = Access Point der Sensoren
+        wifi = {"mode": "ap", "ip": ap.get("ip"), "ssid": ap.get("ssid"),
+                "fallback": False, "rssi": None}
+    else:
+        wifi = {"mode": ws.get("mode"), "ip": ws.get("ip"), "ssid": ws.get("ssid"),
+                # Tab5-Setup-AP = Notfall-AP, weil das Heim-WLAN fehlt
+                "fallback": ws.get("mode") == "ap", "rssi": ws.get("rssi")}
+        if ap.get("active") and SENSOR_AP_MODE == "always":
+            wifi["sensor_ap"] = ap
+    lan = net_config.lan_status()
+    if lan.get("enabled"):
+        wifi["lan"] = {"state": lan.get("state"), "ip": lan.get("ip")}
+    power = {"battery_pct": _last_battery_info.get("percent"),
+             "battery_mv": _last_battery_info.get("voltage_mv")}
+    try:
+        power["charging"] = bool(M5.Power.isCharging())
+    except Exception:
+        pass
+    synced = ntp_clock.is_synced()
+    return {"booting": _hub_booting,
+            "uptime_s": time.ticks_diff(time.ticks_ms(), _boot_t0) // 1000,
+            "wifi": wifi,
+            "time": {"valid": synced, "source": "ntp" if synced else None},
+            "power": power}
+
+
 async def accel_task():
     global _latest_accel_reading, _accel_was_triggered
     period_ms = int(1000 / ACCEL_POLL_HZ)
@@ -689,13 +877,19 @@ async def accel_task():
         # beendete diesen Task dauerhaft (Erschuetterungsalarm bis zum
         # Neustart tot, ohne jede Meldung).
         try:
+            t0 = perf.ticks_ms()
             _latest_accel_reading = accel_source.read()
+            perf.add("Beschleunigung lesen (20 Hz)", t0)
             if _latest_accel_reading.ok:
                 is_triggered = _latest_accel_reading.quake.get("triggered", False)
+                _record_motion(_latest_accel_reading)
                 if is_triggered and not _accel_was_triggered:
                     # Steigende Flanke - Alarm als eigener Task, damit ein
                     # langsamer Ton diesen 20Hz-Loop nicht blockiert.
                     asyncio.create_task(_play_alarm(accel_widget_cfg))
+                    _motion_api["events"] += 1
+                    _motion_api["last_event_ms"] = time.ticks_ms()
+                    sensor_hub.mark("quake_event")   # /api/data-Long-Poll aufwecken
                 _accel_was_triggered = is_triggered
         except Exception as e:
             now = time.time()
@@ -712,11 +906,54 @@ async def accel_task():
 # eine genaue STA/LTA-Berechnung) UND vom trägen poll_interval_s-Takt der
 # übrigen Widgets (dashboard_refresh_task() unten).
 # ---------------------------------------------------------------------------
+HUB_NOISE = HUB_ENABLED and bool(cfg.get("sensor_hub", {}).get("noise", {}).get("enabled", True))
+
+
+async def noise_level_task():
+    """Lärmpegel-Widget (siehe dashboard.py::_build_noise_level()) im
+    kürzeren Takt aktualisieren - NUR solange so ein Widget auf dem
+    aktiven Dashboard ist, sonst wird das Mikrofon hier gar nicht
+    angefasst (die normale Messung alle 20s in local_sensor_log_task()
+    bleibt davon unberührt)."""
+    global _latest_mic_reading
+    while True:
+        interval_s = 5          # ohne Lärmpegel-Widget nur alle 5s nachsehen
+        t0 = time.ticks_ms()
+        screen = dashboard_screen
+        if mic_source is not None and (screen is not None or HUB_NOISE):
+            try:
+                if screen is not None and screen.has_noise_level():
+                    interval_s = screen.noise_level_interval()   # 1s
+                    t0 = perf.ticks_ms()
+                    reading = await mic_source.read_async()
+                    if reading is not None:
+                        _latest_mic_reading = reading
+                        _record_noise(reading)
+                        t0 = perf.ticks_ms()
+                        screen.update_noise_level(reading)
+                        perf.add("Laermpegel-Widget zeichnen", t0)
+                elif HUB_NOISE:
+                    # Sensor-Hub: /api/data braucht den Pegel jede Sekunde
+                    # (30-s-Fenster/Leq wie beim Core2), auch ohne Widget
+                    interval_s = 1
+                    t0 = perf.ticks_ms()
+                    reading = await mic_source.read_async()
+                    if reading is not None:
+                        _latest_mic_reading = reading
+                        _record_noise(reading)
+            except Exception as e:
+                print("Fehler in noise_level_task():", e)
+        # Messung + Berechnung abziehen, damit der Takt wirklich ~1s bleibt
+        # (mindestens 200 ms Pause, damit andere Tasks drankommen).
+        spent = time.ticks_diff(time.ticks_ms(), t0)
+        await asyncio.sleep_ms(max(200, interval_s * 1000 - spent))
+
+
 async def accel_display_task():
     while True:
         if dashboard_screen is not None:
             try:
-                dashboard_screen.update_acceleration(_latest_accel_reading)
+                perf.timed("Beschleunigung zeichnen", dashboard_screen.update_acceleration, _latest_accel_reading)
             except Exception as e:
                 print("Fehler in accel_display_task() (Zyklus übersprungen):", e)
         await asyncio.sleep(1)
@@ -736,7 +973,7 @@ async def pc_status_task():
     while True:
         if dashboard_screen is not None:
             try:
-                dashboard_screen.update_pc_status()
+                perf.timed("PC-Status", dashboard_screen.update_pc_status)
             except Exception as e:
                 print("Fehler in pc_status_task() (Zyklus übersprungen):", e)
         await asyncio.sleep(3)
@@ -752,7 +989,7 @@ async def network_state_task():
     while True:
         if dashboard_screen is not None:
             try:
-                dashboard_screen.poll_network_state()
+                perf.timed("HA/Atom anwenden", dashboard_screen.poll_network_state)
             except Exception as e:
                 print("Fehler in network_state_task() (Zyklus übersprungen):", e)
         await asyncio.sleep(2)
@@ -769,6 +1006,56 @@ async def network_state_task():
 # ---------------------------------------------------------------------------
 _latest_air_reading = None
 _latest_mic_reading = None
+
+# Mikrofon-Werte für /api/data (api_data.py, Core2-Format): letzter Wert,
+# Spitzenwert seit Start/Reset und 30-s-Fenster (mit Leq)
+_noise_api = {"ok": False, "msg": "Noch keine Messung", "db": None, "peak_db": None,
+              "bands_db": None, "band_hz": None, "t_ms": None}
+
+
+def _record_noise(reading):
+    """Nach jeder Mikrofon-Messung aufrufen (Lärmpegel-Task und 20-s-Zyklus)."""
+    if reading is None:
+        return
+    if not reading.ok:
+        _noise_api["ok"] = False
+        _noise_api["msg"] = reading.msg
+        return
+    db = reading.db
+    peak = _noise_api.get("peak_db")
+    _noise_api.update({
+        "ok": True, "msg": None, "db": db,
+        "peak_db": db if peak is None or (db is not None and db > peak) else peak,
+        "bands_db": reading.bands_db, "band_hz": reading.band_hz,
+        "t_ms": time.ticks_ms(),
+    })
+    live_stats.stats("noise_db", sensor_hub.window_s(), leq=True).add(db)
+
+
+def reset_noise_peak():
+    _noise_api["peak_db"] = None
+
+
+def _push_sensor_display():
+    """Nutzerwunsch (alles harmonisch im 20s-Takt): Sensor-Kacheln auf dem
+    Dashboard (Klima, Luftqualität lokal/Extern 1/2, Akustik, Equalizer)
+    SOFORT nach einer neuen Messung aktualisieren, statt bis zum nächsten,
+    davon unabhängigen dashboard_refresh_task()-Zyklus zu warten (sonst
+    konnte ein Wert bis zu 20s alt sein, bevor er sichtbar wurde).
+    Nur Anzeige - liest selbst keinen Sensor (deshalb die None-Prüfung:
+    _refresh_local_sensors() würde sonst ersatzweise selbst messen)."""
+    screen = globals().get("dashboard_screen")
+    if screen is None or _latest_air_reading is None or _latest_mic_reading is None:
+        return
+    try:
+        screen._refresh_local_sensors(_latest_accel_reading, _latest_air_reading, _latest_mic_reading)
+    except Exception as e:
+        print("Sensor-Anzeige-Update fehlgeschlagen:", e)
+# AUDIT-FIX (Diagnose für "Lokal zeigt im Sensor-Dashboard nie Daten an") -
+# siehe local_sensor_log_task() unten: rate-begrenzter Zeitstempel, damit
+# im Log sichtbar wird, WARUM der BME688 gerade nicht "ok" ist, statt nur
+# stillschweigend nichts in die Historie zu schreiben.
+_air_not_ok_logged_ms = None
 
 
 def _persist_iaq_baseline():
@@ -789,8 +1076,7 @@ def _persist_iaq_baseline():
 
 async def local_sensor_log_task():
     """Liest BME688 (Luft) + Mikrofon EINMAL pro Zyklus, UNABHÄNGIG davon,
-    ob gerade das Haupt-Dashboard oder das Sensor-Dashboard sichtbar ist
-    (siehe screens/sensor_history_screen.py) - vorher passierte das nur
+    welches Dashboard gerade sichtbar ist - vorher passierte das nur
     innerhalb von DashboardScreen.refresh(), das komplett aussetzt,
     sobald dashboard_screen beim Bildschirmwechsel auf None gesetzt wird
     (siehe main() unten). Ergebnis: der Verlaufspuffer (history) fror
@@ -802,46 +1088,91 @@ async def local_sensor_log_task():
     _latest_air_reading/_latest_mic_reading beim Anzeige-Update, statt
     selbst nochmal zu lesen - sonst würde der BME688 doppelt so oft
     gelesen wie beabsichtigt (siehe frühere "nicht zu oft heizen"-Beratung)."""
-    global _latest_air_reading, _latest_mic_reading
+    global _latest_air_reading, _latest_mic_reading, _air_not_ok_logged_ms
     poll_interval_s = room_sensor_cfg["poll_interval_s"]
-    sd_last_ms = None
-    long_last_ms = None
     iaq_saved_ms = None
     startup_retries = 0
     while True:
         try:
+            t0 = perf.ticks_ms()
             _latest_air_reading = air_sensor_manager.read() if air_sensor_manager is not None else None
-            _latest_mic_reading = mic_source.read() if mic_source is not None else None
+            perf.add("BME688 lesen", t0)
+            if mic_source is not None:
+                t0 = perf.ticks_ms()
+                # Misst der Lärmpegel-Takt ohnehin jede Sekunde, dessen
+                # Messung wiederverwenden statt erneut aufzunehmen
+                _latest_mic_reading = await mic_source.read_async(max_age_ms=3000)
+            else:
+                _latest_mic_reading = None
+            _record_noise(_latest_mic_reading)
+            t0 = perf.ticks_ms()
+            _push_sensor_display()
+            perf.add("Sensor-Kacheln zeichnen", t0)
+
+            # AUDIT-FIX (Nutzer-Meldung: "Lokal" zeigt im Sensor-Dashboard-
+            # Chart nie Daten an, Extern 1/2 schon) - Ursache: combined wurde
+            # bisher auch dann als "nicht leer" gewertet (und in history/
+            # den Verlauf geschrieben), wenn NUR Beschleunigung und/oder
+            # Mikrofon einen Wert lieferten, der BME688 (air_reading) aber
+            # nicht "ok" war. Ein solcher Eintrag hat nie temp_c/humidity/
+            # iaq_score - genau die Messgrößen, die der Sensor-Screen-Chart
+            # zeichnet - und blieb damit für "Lokal" dauerhaft leer, egal ob
+            # der BME688 zwischenzeitlich längst gefunden wurde. Jetzt wie
+            # bei den externen Sensoren (siehe external_sensor_log_task()
+            # oben): ist der BME688 nicht ok (z.B. nicht angeschlossen), wird
+            # schlicht NICHTS geschrieben für diesen Zyklus - kein Crash,
+            # keine unvollständige Zeile. Ist er ok (beim Booten gefunden
+            # oder danach erkannt), wird ganz normal wie gewohnt bis zu 6 h
+            # im RAM gespeichert (TieredHistory, siehe sensors/history.py).
+            air_ok = _latest_air_reading is not None and _latest_air_reading.ok
+            if not air_ok:
+                # Diagnose (siehe _air_not_ok_logged_ms oben) - max. alle 60s,
+                # damit im Log sichtbar wird, WARUM gerade nichts in die
+                # Lokal-Historie geschrieben wird, statt nur stiller Leere.
+                now_ms_diag = time.ticks_ms()
+                if (_air_not_ok_logged_ms is None
+                        or time.ticks_diff(now_ms_diag, _air_not_ok_logged_ms) >= 60000):
+                    _air_not_ok_logged_ms = now_ms_diag
+                    # AUDIT-FIX (Nutzer-Meldung: Log zeigt "BME688 nicht ok" mit
+                    # Netzwerk-Fehlertexten wie "Server kürzlich nicht erreichbar" -
+                    # das legt fälschlich einen I2C-Fehler nahe). Tatsächliche
+                    # Ursache: room_sensor.mode="auto" lässt AirSensorManager.read()
+                    # automatisch auf die ALTE Remote-Fallback-Quelle (fester
+                    # "Magic-Mirror-Proxy /api/env-sensor", siehe air_quality.py -
+                    # NICHT dasselbe wie Extern 1/2!) ausweichen, sobald der lokale
+                    # BME688 gerade nicht gefunden wird - und genau DIESER Fallback
+                    # schlägt dann fehl, nicht der BME688 selbst. reading.source
+                    # zeigt das jetzt klar an, statt es zu verschleiern.
+                    source = getattr(_latest_air_reading, "source", None)
+                    if source == "local":
+                        label = "BME688 (lokal) nicht ok"
+                    else:
+                        label = "BME688 nicht angeschlossen, Remote-Fallback (source=%r) ebenfalls nicht ok" % source
+                    print("local_sensor_log_task: %s, Lokal-Historie bleibt leer (msg=%r, reading=%r)"
+                          % (label, getattr(_latest_air_reading, "msg", None), _latest_air_reading))
 
             combined = {}
-            if _latest_air_reading is not None and _latest_air_reading.ok:
+            if air_ok:
                 combined.update(_latest_air_reading.as_dict())
             if _latest_accel_reading is not None and _latest_accel_reading.ok:
                 combined.update(_latest_accel_reading.as_dict())
             if _latest_mic_reading is not None and _latest_mic_reading.ok:
                 combined.update(_latest_mic_reading.as_dict())
 
-            if combined:
+            if air_ok:
                 history.add(combined)
                 now_ms = time.ticks_ms()
-                if long_last_ms is None or time.ticks_diff(now_ms, long_last_ms) >= HISTORY_LONG_STEP_S * 1000:
-                    history_long.add(combined)
-                    long_last_ms = now_ms
                 if iaq_saved_ms is None or time.ticks_diff(now_ms, iaq_saved_ms) >= 3600 * 1000:
                     iaq_saved_ms = now_ms
                     _persist_iaq_baseline()
-                if sd_logger is not None:
-                    # "sd_log_interval_s" (Web-UI /sensors) wurde bisher gespeichert
-                    # aber nie gelesen - es wurde bei JEDEM Poll (20s) geschrieben.
-                    sd_interval_s = config.load_readonly().get("room_sensor", {}).get("sd_log_interval_s", 60)
-                    if sd_last_ms is None or time.ticks_diff(now_ms, sd_last_ms) >= sd_interval_s * 1000:
-                        sd_logger.log(combined)
-                        sd_last_ms = now_ms
         except Exception as e:
             print("Fehler in local_sensor_log_task() (Zyklus übersprungen):", e)
+            # Diagnose: vollständiger Traceback (Datei + Zeile), damit klar
+            # ist, WO genau der Fehler entsteht (z.B. in sensors/air_quality.py).
+            sys.print_exception(e)
         # Ist der erste Messwert nach dem Boot noch nicht da (Sensor braucht einen Moment),
-        # in den ersten Versuchen nach 3 s erneut lesen statt erst nach poll_interval_s (20 s).
-        wait_s = poll_interval_s
+        # in den ersten Versuchen nach 3 s erneut lesen statt erst nach LOCAL_INTERVAL_S.
+        wait_s = LOCAL_INTERVAL_S
         if startup_retries < 8 and (_latest_air_reading is None or not _latest_air_reading.ok):
             startup_retries += 1
             wait_s = 3
@@ -860,50 +1191,248 @@ def _fetch_external_climate(screen, parts):
     return widget_sources.fetch_climate_ext(parts)
 
 
+# ---------------------------------------------------------------------------
+# /api/data (Core2-SensorHub-Format) für die normalen externen Quellen
+# Extern 1/2 (Adresse unter /sensors): je Quelle der letzte Abruf mit den
+# Feldern, die api_data.py für "sensors" braucht (Format wie sensor_hub).
+# ---------------------------------------------------------------------------
+_ext_api = [None, None]
+_ext_api_fresh = [False]
+EXT_OFFLINE_AFTER_S = 90   # externe Quellen werden alle 20 s abgefragt
+
+
+def _update_ext_api_state(idx, data):
+    if idx > 1:
+        return
+    now = time.ticks_ms()
+    prev = _ext_api[idx] or {}
+    src = external_sources_cfg[idx] if idx < len(external_sources_cfg) else {}
+    st = {"slot": idx + 1, "name": src.get("name") or "Extern %d" % (idx + 1),
+          "host": (src.get("base_url") or "").split("//")[-1].rstrip("/") or None,
+          "errors": prev.get("errors", 0), "last_ok_ms": prev.get("last_ok_ms"),
+          "readings": prev.get("readings", 0), "reading_ms": prev.get("reading_ms"),
+          "reading_key": prev.get("reading_key")}
+    data = data or {}
+    if data.get("temp_c") is not None or data.get("ok"):
+        key = data.get("gas_seq")
+        if key is None:
+            key = (data.get("temp_c"), data.get("humidity"), data.get("pressure_hpa"), data.get("gas_ohm"))
+        if key != st["reading_key"]:
+            st["readings"] += 1
+            st["reading_ms"] = now
+            st["reading_key"] = key
+            _ext_api_fresh[0] = True
+        st["last_ok_ms"] = now
+        st["errors"] = 0
+        st.update({"device_name": data.get("device_name"), "temperature": data.get("temp_c"),
+                   "humidity": data.get("humidity"), "pressure": data.get("pressure_hpa"),
+                   "gas": data.get("gas_ohm"), "gas_seq": data.get("gas_seq"),
+                   "mem_free": data.get("mem_free"),
+                   "iaq": {"ok": data.get("iaq_ok", True), "score": data.get("iaq_score"),
+                           "confidence": data.get("iaq_confidence"), "mode": data.get("iaq_mode")},
+                   "bme_ok": bool(data.get("ok")),
+                   "msg": data.get("sensor_error") or data.get("msg")})
+    else:
+        st["errors"] += 1
+        for k in ("device_name", "temperature", "humidity", "pressure", "gas", "gas_seq",
+                  "mem_free", "iaq", "bme_ok"):
+            st[k] = prev.get(k)
+        st["msg"] = data.get("msg") or "Keine Antwort"
+    _ext_api[idx] = st
+
+
+def _api_sensors():
+    """Extern 1/2 für /api/data - online/ok/msg wie beim Core2-SensorHub."""
+    now = time.ticks_ms()
+    out = []
+    for idx in range(2):
+        st = dict(_ext_api[idx] or {})
+        src = external_sources_cfg[idx] if idx < len(external_sources_cfg) else {}
+        st.setdefault("slot", idx + 1)
+        st.setdefault("name", src.get("name") or "Extern %d" % (idx + 1))
+        if not (src.get("enabled") and src.get("base_url")):
+            st.update({"online": False, "ok": False, "msg": "Nicht konfiguriert (/sensors)"})
+            out.append(st)
+            continue
+        last = st.get("last_ok_ms")
+        age = None if last is None else time.ticks_diff(now, last) / 1000.0
+        st["online"] = age is not None and age <= EXT_OFFLINE_AFTER_S
+        st["ok"] = bool(st["online"] and st.get("bme_ok") and st.get("temperature") is not None)
+        if age is None:
+            st["msg"] = st.get("msg") or "Noch keine Daten"
+        elif not st["online"]:
+            st["msg"] = "Offline (no answer for %ds)" % int(age)
+        elif st["ok"]:
+            st["msg"] = "OK" if not st.get("errors") else "Retrying (%d missed)" % st["errors"]
+        out.append(st)
+    return out
+
+
+def _record_pressure_diff(hub=False):
+    """Neuen Differenzdruck-Rohwert (Extern 1 - Extern 2, Pa) aufzeichnen,
+    sobald beide Quellen einen aktuellen Luftdruck haben."""
+    if hub:
+        # Sensor-Hub: ungerundete Werte nehmen (die Verläufe speichern den
+        # Luftdruck auf 0.01 hPa = 1 Pa gerundet) - gleiche Rechnung wie
+        # sensor_hub.diff() und damit wie /sensors und /api/data
+        s0, s1 = sensor_hub.STATE["sensors"][0], sensor_hub.STATE["sensors"][1]
+        if s0.get("ok") and s1.get("ok") and s0.get("pressure") is not None and s1.get("pressure") is not None:
+            diff_history.add({"raw_pa": round((s0["pressure"] - s1["pressure"]) * 100.0, 2)})
+        return
+    if len(external_histories) < 2:
+        return
+    a = external_histories[0].latest()
+    b = external_histories[1].latest()
+    if not a or not b:
+        return
+    pa, pb = a[1].get("pressure_hpa"), b[1].get("pressure_hpa")
+    if pa is None or pb is None:
+        return
+    now = time.time()
+    if abs(a[0] - b[0]) > DIFF_MAX_SKEW_S or now - max(a[0], b[0]) > DIFF_MAX_SKEW_S:
+        return
+    last = diff_history.latest()
+    if last is not None and last[0] >= max(a[0], b[0]):
+        return   # dieses Messwertpaar ist schon eingetragen
+    raw_pa = round((pa - pb) * 100.0, 2)
+    diff_history.add({"raw_pa": raw_pa}, ts=max(a[0], b[0]))
+    info = _pressure_diff_info()
+    if info.get("ok"):
+        live_stats.stats("dp_pa", sensor_hub.window_s()).add(info["dp_pa"])   # /api/data diff.window
+
+
+def _pressure_diff_info():
+    """Aktueller Differenzdruck für /sensors (Nullabgleich): letzter Rohwert
+    aus diff_history plus Umkehrung/Nullpunkt aus der Konfiguration."""
+    dc = (config.load_readonly().get("sensor_hub", {}) or {}).get("diff", {}) or {}
+    try:
+        zero = float(dc.get("zero_offset_pa") or 0.0)
+    except (TypeError, ValueError):
+        zero = 0.0
+    invert = bool(dc.get("invert"))
+    info = {"zero_offset_pa": zero, "invert": invert}
+    last = diff_history.latest()
+    if last is None or time.time() - last[0] > 3 * DIFF_MAX_SKEW_S:
+        info.update({"ok": False, "msg": "Keine aktuellen Luftdruck-Werte von Extern 1 und Extern 2"})
+        return info
+    raw = last[1].get("raw_pa")
+    signed = -raw if invert else raw
+    info.update({"ok": True, "raw_pa": raw, "signed_raw_pa": round(signed, 2),
+                 "dp_pa": round(signed - zero, 1), "age_s": int(time.time() - last[0])})
+    return info
+
+
+async def _external_from_hub():
+    """Sensor-Hub-Betrieb: Extern 1/2 aus sensor_hub.py übernehmen (statt
+    eigener HTTP-Abfragen). Jede Sekunde nachsehen; eine NEUE Messung des
+    NanoC6 (Messzähler "readings") landet sofort im Verlauf, auf der SD-Karte
+    und auf den Kacheln - eine unveränderte Messung wird nicht doppelt
+    eingetragen."""
+    seen_version = None
+    last_readings = [None, None]
+    while True:
+        await asyncio.sleep(1)
+        try:
+            version = sensor_hub.STATE["version"]
+            if version == seen_version:
+                continue
+            seen_version = version
+            changed = False
+            for idx in range(min(2, len(external_sources_cfg))):
+                vals = sensor_hub.slot_values(idx)
+                if not vals.get("ok") or vals.get("readings") == last_readings[idx]:
+                    continue
+                last_readings[idx] = vals.get("readings")
+                values = {k: vals.get(k) for k in ("temp_c", "humidity", "pressure_hpa", "iaq_score")
+                          if vals.get(k) is not None}
+                if not values:
+                    continue
+                external_histories[idx].add(values)
+                changed = True
+            if changed:
+                _record_pressure_diff(hub=True)
+                _push_sensor_display()
+        except Exception as e:
+            print("Fehler beim Übernehmen der Hub-Messwerte:", e)
+
+
 async def external_sensor_log_task():
-    """Fragt bis zu 2 externe Core2-MiniDash-BME688-Sensoren (Phase A,
-    siehe HANDOFF.md) im Hintergrund-Thread ab (fetch_worker.py, wie die
+    """Fragt bis zu 2 externe Core2-MiniDash-BME688-Sensoren (Phase A)
+    im Hintergrund-Thread ab (fetch_worker.py, wie die
     übrigen Netzwerk-Widgets - blockiert den Hauptthread NICHT) und füllt
     für jede konfigurierte+aktivierte Quelle ihren eigenen In-RAM-
     Ringpuffer (external_histories), unabhängig davon, welcher Screen
     gerade sichtbar ist - analog zu local_sensor_log_task() oben, nur
     eben nicht-blockierend, da hier (anders als beim lokalen I2C-Sensor)
     ein Netzwerk-Request dahinter steckt."""
+    if HUB_ENABLED:
+        await _external_from_hub()
+        return
     if not _EXTERNAL_SOURCE_IDS:
         return  # keine externen Quellen konfiguriert - Task beendet sich sofort
     poll_interval_s = room_sensor_cfg["poll_interval_s"]
+
+    def _collect_external():
+        # 1. Ergebnisse vom letzten Zyklus abholen und in den
+        # jeweiligen Ringpuffer schreiben. Nur "ok"-Ergebnisse mit
+        # echten Werten aufnehmen, sonst würde eine kurze Störung der
+        # externen Quelle sofort eine Lücke/einen None-Ausreißer im
+        # Verlauf hinterlassen statt einfach diesen einen Messpunkt
+        # auszulassen (_bucketed_series() füllt Lücken ohnehin schon
+        # sauber fort).
+        ext_results = fetch_worker.collect_results(widget_ids=_EXTERNAL_SOURCE_IDS)
+        for widget_id, data in ext_results.items():
+            idx = _EXTERNAL_SOURCE_IDS.index(widget_id)
+            _update_ext_api_state(idx, data)
+            if data and data.get("ok"):
+                values = {k: data.get(k) for k in ("temp_c", "humidity", "pressure_hpa", "iaq_score")
+                          if data.get(k) is not None}
+                if values:
+                    external_histories[idx].add(values)
+
+        if ext_results:
+            _record_pressure_diff()
+            _push_sensor_display()  # Extern-1/2-Kacheln sofort aktualisieren
+            if _ext_api_fresh[0]:
+                _ext_api_fresh[0] = False
+                sensor_hub.mark("sensors")   # /api/data: neue Messrunde (seq, Long-Poll)
+
     while True:
         try:
-            # 1. Ergebnisse vom letzten Zyklus abholen und in den
-            # jeweiligen Ringpuffer schreiben. Nur "ok"-Ergebnisse mit
-            # echten Werten aufnehmen, sonst würde eine kurze Störung der
-            # externen Quelle sofort eine Lücke/einen None-Ausreißer im
-            # Verlauf hinterlassen statt einfach diesen einen Messpunkt
-            # auszulassen (_bucketed_series() füllt Lücken ohnehin schon
-            # sauber fort, siehe screens/sensor_history_screen.py).
-            for widget_id, data in fetch_worker.collect_results(widget_ids=_EXTERNAL_SOURCE_IDS).items():
-                idx = _EXTERNAL_SOURCE_IDS.index(widget_id)
-                if data and data.get("ok"):
-                    values = {k: data.get(k) for k in ("temp_c", "humidity", "pressure_hpa", "iaq_score")
-                              if data.get(k) is not None}
-                    if values:
-                        external_histories[idx].add(values)
-
             # 2. Neue Abrufe anstoßen (nicht abwarten!) - nur für
             # Quellen, die sowohl konfiguriert (base_url gesetzt) als
             # auch aktiviert sind.
+            # AUDIT-FIX (gleicher zentraler Backoff wie bei ALLEN
+            # widget_catalog.py::_BACKGROUND_FETCHERS-Kinds, siehe dortigen
+            # _SHORT_BACKOFF_KWARGS-Kommentar) - ohne diesen Override würde
+            # ein einzelner fehlgeschlagener Versuch kurz nach dem Booten
+            # (WLAN noch nicht verbunden) auch diesen externen Sensor bis
+            # zu 30 Minuten (fetch_worker.py-Default) auf "nicht erreichbar"
+            # stehen lassen, obwohl er kurz danach wieder erreichbar wäre -
+            # exakt dasselbe Muster, nur eben nicht über _BACKGROUND_
+            # FETCHERS, sondern diesen eigenen Task.
             for idx, src_cfg in enumerate(external_sources_cfg):
                 if src_cfg.get("enabled") and src_cfg.get("base_url"):
-                    fetch_worker.submit(_EXTERNAL_SOURCE_IDS[idx], _fetch_external_climate, None, src_cfg)
+                    fetch_worker.submit(_EXTERNAL_SOURCE_IDS[idx], _fetch_external_climate, None, src_cfg,
+                                        backoff_base_s=3, backoff_max_s=20)
         except Exception as e:
             print("Fehler in external_sensor_log_task() (Zyklus übersprungen):", e)
-        await asyncio.sleep(poll_interval_s)
+        # Nutzerwunsch (harmonischer 20s-Takt): Ergebnisse nicht erst beim
+        # NÄCHSTEN Zyklus (bis zu 20s später) abholen, sondern jede Sekunde
+        # nachsehen - ein neuer Messwert landet so ca. 1-2s nach der
+        # Abfrage im Verlauf und auf den Kacheln.
+        for _ in range(int(poll_interval_s)):
+            await asyncio.sleep(1)
+            try:
+                _collect_external()
+            except Exception as e:
+                print("Fehler beim Abholen externer Messwerte:", e)
 
 
 async def config_save_debounce_task():
     """Schreibt eine per config.request_save() vorgemerkte Änderung
     spätestens config.DEBOUNCE_S Sekunden nach der letzten Änderung auf
-    den Flash (Optimierungs-Backlog Punkt 3, siehe HANDOFF.md/
+    den Flash (Optimierungs-Backlog Punkt 3, siehe 
     config.py::flush_pending() für das Warum). 1s-Takt reicht locker (die
     eigentliche Wartezeit ist ohnehin config.DEBOUNCE_S=2s, ein 1s-Raster
     verzögert das Schreiben dadurch um höchstens ~1s zusätzlich)."""
@@ -924,16 +1453,18 @@ async def dashboard_refresh_task():
     while True:
         if dashboard_screen is not None:
             try:
+                t0 = perf.ticks_ms()
                 dashboard_screen.refresh(accel_reading=_latest_accel_reading,
                                           air_reading=_latest_air_reading,
                                           mic_reading=_latest_mic_reading)
+                perf.add("Dashboard-Refresh (Widgets)", t0)
                 if not _first_cycle_logged:
                     # Nur beim ALLERERSTEN Zyklus geloggt (siehe
                     # widget_catalog.py::refresh()-Docstring "Boot-Burst" -
                     # hier werden alle fälligen Netzwerk-Abrufe auf einmal
                     # ANGESTOSSEN, die Ergebnisse selbst kommen aber erst
                     # asynchron über die nächsten paar Zyklen zurück, siehe
-                    # HANDOFF-Antwort zur Update-Zyklus-Frage) - für die
+                    # Update-Zyklus) - für die
                     # Boot-Zeitmessung trotzdem der relevante Meilenstein:
                     # ab hier "arbeitet" das Dashboard sichtbar.
                     _boot_log("erster dashboard_refresh_task()-Zyklus fertig (Boot-Burst angestoßen)")
@@ -973,7 +1504,9 @@ async def status_bar_task(wifi_mode):
         # bereits gelöschtes LVGL-Objekt zeigen (LvReferenceError, genau
         # das ist beim ersten Test nach einem Reload so passiert).
         try:
+            t0 = perf.ticks_ms()
             await _status_bar_update()
+            perf.add("Statusleiste", t0)
         except Exception as e:
             # Frueher OHNE try/except um den ganzen Block: z.B. ein
             # LvReferenceError waehrend eines Live-Reloads beendete den Task
@@ -985,7 +1518,7 @@ async def status_bar_task(wifi_mode):
 async def _status_bar_update():
     if dashboard_screen is not None:
         status_bar = dashboard_screen.status_bar
-        status_bar.set_wifi_connected(wifi_manager.sta_connected())
+        status_bar.set_wifi_connected(wifi_manager.sta_connected() or net_config.lan_connected())
         # M5.Power.getBatteryLevel() - per diagnose_battery.py bestätigt
         # echte, sich leicht bewegende Werte (anders als der bekannte
         # M5.Imu/M5.Mic-"meldet Erfolg, liefert aber nichts"-Bug auf
@@ -1065,7 +1598,6 @@ def _get_full_state():
 
 web_server.get_state = _get_full_state
 web_server.get_ha_states = ha.get_states
-web_server.sd_reader = sd_reader
 # Sicherer Default, bis _build_dashboard_screen() weiter unten das echte
 # dashboard_screen.get_snapshot() verdrahtet (z.B. falls die erste
 # Web-Anfrage zufällig zwischen Boot und erstem Dashboard-Aufbau kommt).
@@ -1085,7 +1617,11 @@ def _get_external_sensors_state():
         latest = hist.latest()
         name = src_cfg.get("name") or "Extern"
         if latest is None:
-            out.append({"name": name, "ok": False, "msg": "Noch keine Daten"})
+            msg = "Noch keine Daten"
+            if HUB_ENABLED:
+                idx = external_sources_cfg.index(src_cfg)
+                msg = sensor_hub.STATE["sensors"][idx].get("msg") or msg
+            out.append({"name": name, "ok": False, "msg": msg})
             continue
         values = latest[1]
         entry = {"name": name, "ok": True}
@@ -1098,6 +1634,156 @@ def _get_external_sensors_state():
 
 
 web_server.get_external_sensors_state = _get_external_sensors_state
+
+
+# ---------------------------------------------------------------------------
+# /api/all (Nutzerwunsch: EIN Aufruf mit allen gesammelten Informationen,
+# z.B. damit eine KI den Zustand einschätzen kann). Liest ausschließlich
+# bereits vorhandene Werte aus dem Speicher - KEIN Netzwerkzugriff, KEINE
+# neue Sensormessung, blockiert also nicht. Enthält zusätzlich zu den
+# aktuellen Werten eine Verlaufs-Zusammenfassung (1h/6h: min/max/Mittel/
+# Veränderung) und eine "meta"-Sektion mit Einheiten und Bedeutung der
+# Werte, damit ein Leser (Mensch oder KI) sie ohne Vorwissen einordnen kann.
+# ---------------------------------------------------------------------------
+_SUMMARY_KEYS = ("temp_c", "humidity", "pressure_hpa", "iaq_score", "sound_db")
+
+
+def _local_time_str(ts):
+    try:
+        t = ntp_clock.from_epoch(ts)
+        return "%04d-%02d-%02d %02d:%02d:%02d" % (t[0], t[1], t[2], t[3], t[4], t[5])
+    except Exception:
+        return None
+
+
+def _round(v, nd=1):
+    try:
+        return round(float(v), nd)
+    except Exception:
+        return None
+
+
+def _summarize_rows(rows, seconds, keys):
+    """min/max/Mittel/aktuell/Veränderung je Messgröße über die letzten
+    `seconds` Sekunden. Veränderung = aktueller Wert minus ältester Wert im
+    Zeitfenster (positiv = gestiegen)."""
+    if not rows:
+        return None
+    cutoff = time.time() - seconds
+    window = []
+    for row in reversed(rows):
+        if row[0] < cutoff:
+            break
+        window.append(row)
+    if not window:
+        return None
+    window.reverse()
+    out = {"points": len(window), "from": _local_time_str(window[0][0]),
+           "to": _local_time_str(window[-1][0])}
+    for key in keys:
+        vals = [r[1].get(key) for r in window if r[1].get(key) is not None]
+        if not vals:
+            continue
+        out[key] = {
+            "min": _round(min(vals)), "max": _round(max(vals)),
+            "avg": _round(sum(vals) / len(vals)), "latest": _round(vals[-1]),
+            "change": _round(vals[-1] - vals[0]),
+        }
+    return out
+
+
+def _local_rows_merged():
+    """Lokaler Verlauf (fein + grob, siehe TieredHistory) - max. 6 h."""
+    return history._buf
+
+
+def _get_api_all():
+    now = time.time()
+    state = _get_full_state()
+
+    local_rows = _local_rows_merged()
+    history_summary = {
+        "local": {
+            "last_1h": _summarize_rows(local_rows, 3600, _SUMMARY_KEYS),
+            "last_6h": _summarize_rows(local_rows, 21600, _SUMMARY_KEYS),
+        },
+    }
+    for idx, (src_cfg, hist) in enumerate(zip(external_sources_cfg, external_histories)):
+        if not src_cfg.get("base_url"):
+            continue
+        history_summary["ext%d" % (idx + 1)] = {
+            "name": src_cfg.get("name") or ("Extern %d" % (idx + 1)),
+            "last_1h": _summarize_rows(hist._buf, 3600, _SUMMARY_KEYS[:4]),
+            "last_6h": _summarize_rows(hist._buf, 21600, _SUMMARY_KEYS[:4]),
+        }
+
+    # Relais: nur der zuletzt im Hintergrund gelesene Zustand (kein Abruf)
+    relays = []
+    for idx, board_cfg in enumerate(config.load_readonly().get("atom_boards", [])):
+        status, _seq = fetch_worker.bg_get("atom_status:%d" % idx)
+        relays.append({
+            "name": board_cfg.get("name") or ("Atom-Switch-%d" % (idx + 1)),
+            "enabled": bool(board_cfg.get("enabled")),
+            "status": status,
+        })
+
+    try:
+        wifi = wifi_manager.status()
+    except Exception as e:
+        wifi = {"error": str(e)}
+
+    snapshot_fn = web_server.get_widget_snapshot
+    try:
+        widgets = snapshot_fn() if snapshot_fn else {}
+    except Exception as e:
+        widgets = {"error": str(e)}
+
+    active_profile = _get_active_dashboard_profile(config.load_readonly())
+
+    return {
+        "timestamp": int(now),
+        "local_time": _local_time_str(now),
+        "device": "M5Stack Tab5 Dashboard",
+        "sensors": {
+            "local": state,                               # interner BME688, Mikrofon, Beschleunigung
+            "external": _get_external_sensors_state(),    # Extern 1/2 (letzter Wert)
+        },
+        "history_summary": history_summary,
+        "widgets": widgets,                               # zuletzt geladene Daten der Online-Widgets
+        "relays": relays,
+        "system": {
+            "active_dashboard": active_profile.get("name"),
+            "mem_free": gc.mem_free(),
+            "battery": _last_battery_info,
+            "load": _load_info,
+            "wifi": wifi,
+            "uptime_s": time.ticks_diff(time.ticks_ms(), _boot_t0) // 1000,
+        },
+        "meta": {
+            "units": {
+                "temp_c": "Grad Celsius", "humidity": "% relative Luftfeuchte",
+                "pressure_hpa": "Hektopascal", "gas_ohm": "Ohm (Gaswiderstand BME688)",
+                "iaq_score": "Luftqualitäts-Score 0-100",
+                "sound_db": "geschätzter Schallpegel in dB (nicht kalibriert)",
+                "accel magnitude": "g",
+            },
+            "iaq_score": ("Eigener Score aus Gaswiderstand und Feuchte (sensors/iaq_tracker.py), "
+                          "HÖHER = BESSERE Luft: >=80 ausgezeichnet, 60-79 gut, 40-59 mäßig, "
+                          "20-39 schlecht, <20 sehr schlecht. iaq_confidence (%) zeigt, wie weit "
+                          "die Baseline-Kalibrierung ist; bei niedrigem Wert weniger belastbar."),
+            "sound_db": ("Grobe Schätzung dBFS + Kalibrier-Offset (Standard 100, /sensors -> Sensor-Hub) aus dem eingebauten Mikrofon: ruhiger Raum "
+                         "ca. 30-45, Gespräch 55-65, laut ab 70. Kein geeichtes Messgerät."),
+            "history_summary": ("Je Messgröße min/max/avg/latest über das Zeitfenster, "
+                                "change = aktueller minus ältester Wert (positiv = gestiegen). "
+                                "Nur RAM, max. 6 h: jeder Messwert der letzten Stunde (10-s-Takt), ältere Werte als 3-Minuten-Mittel."),
+            "external": ("Extern 1/2 sind weitere BME688-Sensoren (NanoC6) in anderen Räumen - "
+                         "Rohdaten im Core2-Format unter /api/data."),
+            "widgets": "Rohdaten der Dashboard-Widgets (Wetter, News, Warnungen/NINA, Kalender, ...), Stand des letzten Abrufs.",
+        },
+    }
+
+
+web_server.get_api_all = _get_api_all
 web_server.set_mode = air_sensor_manager.set_mode
 def _iaq_reset():
     """Kalibrierung neu starten UND die gespeicherte Baseline verwerfen (sonst
@@ -1130,29 +1816,28 @@ web_server.cfg_load = config.load
 web_server.cfg_load_ro = config.load_readonly
 
 
-def _ram_history_rows(hours):
-    """Web-Grafiken ohne (funktionierende) SD-Karte: Verlauf aus dem RAM, im
-    selben Format wie sd_reader.read_range() (Liste von Dicts, max. 300 Punkte)."""
-    seconds = hours * 3600.0
-    buf = history._buf
-    fine_cover_s = (buf[-1][0] - buf[0][0]) if len(buf) > 1 else 0
-    if history_long._buf and seconds > fine_cover_s:
-        buf = history_long._buf
-    cutoff = time.time() - seconds
-    rows = [(ts, vals) for ts, vals in buf if ts >= cutoff]
-    step = max(1, len(rows) // 300 + (1 if len(rows) % 300 else 0))
-    out = []
-    for ts, vals in rows[::step]:
-        row = dict(vals)
-        row["timestamp"] = ts
-        out.append(row)
-    return out
-
-
-web_server.get_ram_history = _ram_history_rows
 web_server.cfg_save = config.save
 web_server.cfg_flush_pending = config.flush_pending
 web_server.get_mem_free = gc.mem_free
+web_server.get_load_info = lambda: _load_info
+web_server.net_config = net_config
+web_server.perf = perf
+sensor_hub.cfg_load = config.load_readonly
+sensor_hub.get_own_ip = net_config.sensor_net_ip
+sensor_hub.get_station_count = net_config.ap_station_count
+api_data.get_noise = lambda: _noise_api
+api_data.get_motion = _motion_for_api
+api_data.get_system = _system_for_api
+api_data.unix_time = _unix_time
+if not HUB_ENABLED:
+    # /api/data liefert dann Extern 1/2 aus den normalen externen Quellen
+    api_data.get_sensors = _api_sensors
+web_server.api_data = api_data
+web_server.sensor_hub = sensor_hub
+web_server.reset_noise_peak = reset_noise_peak
+web_server.get_noise = lambda: _noise_api
+web_server.get_pressure_diff = lambda: _pressure_diff_info()
+web_server.get_mic_source = lambda: mic_source
 web_server.get_battery_info = lambda: _last_battery_info
 # Push-Updates vom gepairten Atom-Relais-Board (siehe atom_client.py-
 # Docstring/web_server.py "/api/sync") - aktualisiert nur die Anzeige,
@@ -1164,8 +1849,8 @@ web_server.relay_set_from_partner = (
 
 
 def _atom_get_status(board_index):
-    """Für web_server.py::/api/atom-status/<board_index> (Phase C, siehe
-    HANDOFF.md - zwei unabhängige Boards statt einem)."""
+    """Für web_server.py::/api/atom-status/<board_index> (Phase C -
+    zwei unabhängige Boards statt einem)."""
     if 0 <= board_index < len(atom_clients):
         return atom_clients[board_index].get_status()
     return {"ok": False, "msg": "Unbekanntes Atom-Board (Index %d)" % board_index}
@@ -1227,7 +1912,12 @@ WIFI_AP_RETRY_INTERVAL_S = 60
 WIFI_WEB_IDLE_S = 180
 
 
+_network_available = False
+
+
 def _apply_network_available(available):
+    global _network_available
+    _network_available = bool(available)
     fetch_worker.set_network_ready(available)
     api.network_available = available
     ha.network_available = available
@@ -1270,13 +1960,24 @@ async def wifi_watchdog_task():
         try:
             if web_server.wifi_change_in_progress:
                 continue  # Nutzer wechselt gerade das Netz (siehe web_server.py)
+            if SENSOR_AP_MODE == "lan":
+                # Heimnetz = LAN; WLAN ist nur Sensor-AP (nicht neu verbinden)
+                connected = net_config.lan_connected()
+                _apply_network_available(connected)
+                if connected:
+                    _sync_time_if_needed()
+                if not net_config.sensor_ap_status().get("active"):
+                    print("WLAN-Watchdog: Sensor-AP war aus - starte neu")
+                    net_config.start_sensor_ap(config.load_readonly())
+                continue
             mode = wifi_manager.mode()
             wifi_cfg = config.load_readonly().get("wifi", {})
             ssid = wifi_cfg.get("ssid", "")
             password = wifi_cfg.get("password", "")
 
             if mode == "sta":
-                connected = wifi_manager.sta_connected()
+                # LAN-Modul mit Kabel zählt ebenfalls als "Netz da"
+                connected = wifi_manager.sta_connected() or net_config.lan_connected()
                 _apply_network_available(connected)
                 if connected:
                     down_since = None
@@ -1289,6 +1990,9 @@ async def wifi_watchdog_task():
                     print("WLAN-Watchdog: Verbindung weg - verbinde neu mit", ssid)
                     if await wifi_manager.reconnect_sta_async(ssid, password):
                         print("WLAN-Watchdog: wieder verbunden")
+                        net_config.apply_wlan_ip(config.load_readonly())
+                        if SENSOR_AP_MODE == "always":
+                            net_config.start_sensor_ap(config.load_readonly())
                         _apply_network_available(True)
                         down_since = None
                         _sync_time_if_needed()
@@ -1303,22 +2007,58 @@ async def wifi_watchdog_task():
                 print("WLAN-Watchdog: Access-Point-Modus - versuche Heimnetz", ssid)
                 if await wifi_manager.try_sta_async(ssid, password):
                     print("WLAN-Watchdog: Heimnetz wieder erreichbar")
+                    net_config.apply_wlan_ip(config.load_readonly())
+                    if SENSOR_AP_MODE == "always":
+                        net_config.start_sensor_ap(config.load_readonly())
                     _apply_network_available(True)
                     _sync_time_if_needed(force=True)
         except Exception as e:
             print("Fehler in wifi_watchdog_task() (Zyklus übersprungen):", e)
 
 
+SENSOR_AP_MODE = net_config.sensor_ap_mode(cfg)   # "off" | "lan" | "always" (siehe config.py)
+
+
+async def _boot_network_lan_ap():
+    """Sensor-AP-Modus "lan": Heimnetz über das LAN-Modul, das WLAN des Tab5
+    arbeitet NUR als Access Point für die NanoC6 (wie bisher der Core2).
+    wifi_manager baut dann keine WLAN-Verbindung auf; den Netz-Zustand
+    verfolgt wifi_watchdog_task() über den LAN-Link."""
+    global _hub_booting
+    print("Netzwerk: LAN + Sensor-AP")
+    net_config.start_sensor_ap(cfg)
+    for _ in range(40):              # bis zu 20 s auf das Kabel warten
+        if net_config.lan_connected():
+            break
+        await asyncio.sleep_ms(500)
+    available = net_config.lan_connected()
+    _boot_log("LAN %s" % ("verbunden" if available else "noch ohne Link"))
+    _apply_network_available(available)
+    if available and not _sync_time_if_needed(force=True, retries=3):
+        print("NTP-Zeitsync fehlgeschlagen - Uhr zeigt evtl. falsche Zeit.")
+    if cfg["web_ui"]["enabled"]:
+        asyncio.create_task(_supervised("web_server", web_server.run, cfg["web_ui"]["port"]))
+    fetch_worker.set_network_ready(available)
+    _hub_booting = False
+
+
 async def boot_network_task():
     """WLAN aufbauen (nicht blockierend), danach NTP, Web-UI und Freigabe der
     Netzwerk-Abrufe. Laeuft einmal beim Boot; spaetere Ausfaelle behandelt
     wifi_watchdog_task()."""
+    if SENSOR_AP_MODE == "lan":
+        await _boot_network_lan_ap()
+        return
     print("Verbinde WLAN...")
     _boot_log("vor WLAN-Verbindung (asynchron)")
     mode, ip = await wifi_manager.connect_or_ap_async(cfg)
     _boot_log("WLAN fertig (%s, %s)" % (mode, ip))
     print("WLAN:", mode, ip)
     available = (mode == "sta")
+    if available and net_config.apply_wlan_ip(cfg):
+        _boot_log("statische WLAN-IP gesetzt")
+    if available and SENSOR_AP_MODE == "always":
+        net_config.start_sensor_ap(cfg)   # AP+STA (experimentell)
     _apply_network_available(available)
     if available:
         _boot_log("vor ntp_clock.sync()")
@@ -1331,6 +2071,8 @@ async def boot_network_task():
     if cfg["web_ui"]["enabled"]:
         asyncio.create_task(_supervised("web_server", web_server.run, cfg["web_ui"]["port"]))
     fetch_worker.set_network_ready(available)  # im AP-Modus bleibt es gesperrt (bis der Watchdog das Heimnetz findet)
+    global _hub_booting
+    _hub_booting = False
 
 
 async def main():
@@ -1362,6 +2104,7 @@ async def main():
         asyncio.create_task(_supervised("web_server", web_server.run, cfg["web_ui"]["port"]))
     asyncio.create_task(_supervised("accel_task", accel_task))
     asyncio.create_task(_supervised("accel_display_task", accel_display_task))
+    asyncio.create_task(_supervised("noise_level_task", noise_level_task))
     asyncio.create_task(_supervised("pc_status_task", pc_status_task))
     asyncio.create_task(_supervised("network_state_task", network_state_task))
     asyncio.create_task(_supervised("local_sensor_log_task", local_sensor_log_task))
@@ -1369,6 +2112,11 @@ async def main():
     asyncio.create_task(_supervised("config_save_debounce_task", config_save_debounce_task))
     asyncio.create_task(_supervised("dashboard_refresh_task", dashboard_refresh_task))
     asyncio.create_task(_supervised("reload_watcher_task", reload_watcher_task))
+    asyncio.create_task(_supervised("load_monitor_task", load_monitor_task))
+    # LAN-Modul (W5500/PoE) - beendet sich sofort, wenn in /system nicht aktiviert
+    asyncio.create_task(_supervised("lan_task", net_config.lan_task, config.load_readonly))
+    # Sensor-Hub (NanoC6 direkt, ersetzt den Core2) - endet sofort, wenn aus
+    asyncio.create_task(_supervised("sensor_hub", sensor_hub.run))
     asyncio.create_task(_supervised("status_bar_task", status_bar_task, "unknown"))
     if not DEBUG_DISABLE_WIFI:
         asyncio.create_task(_supervised("wifi_watchdog_task", wifi_watchdog_task))

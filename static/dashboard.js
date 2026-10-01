@@ -1,6 +1,6 @@
 // JS für den Dashboard-Editor ("/dashboard", siehe web_server.py::
 // _dashboard_page_html()/DASHBOARD_BODY). Ausgelagert aus einem
-// Python-String (Optimierungs-Backlog Punkt 5/7, siehe HANDOFF.md).
+// Python-String (Optimierungs-Backlog Punkt 5/7).
 // Erwartet window.PAGE_DATA.cols/rows (siehe kleines Inline-Script direkt
 // vor dieser Datei im HTML - die einzigen pro Seitenaufruf wirklich
 // dynamischen Werte hier, für addHaRow()'s Klick-Raster).
@@ -75,17 +75,21 @@ function uploadLogo(inputEl) {
 
   const formData = new FormData();
   formData.append('file', file);
-  // Bisherigen Dateinamen (ohne .bin) weiterverwenden, falls schon einer
-  // gesetzt ist - sonst vom PNG-Dateinamen ableiten.
-  // NUR den Dateinamen selbst weiterverwenden, keinen ggf. schon
-  // enthaltenen Pfad (z.B. "/flash/static/logo1.bin" nach einem
-  // vorherigen erfolgreichen Upload - siehe uploadLogo()-Erfolgsfall
-  // unten, der fileFieldEl.value auf den VOLLEN Pfad setzt) - sonst
-  // würde der komplette Pfad inkl. Schrägstrichen als "Dateiname" an
-  // den Server geschickt und dort zurecht als ungültig abgelehnt
-  // (Schutz gegen Pfad-Ausbruch, siehe web_server.py-Route).
-  const existingName = (fileFieldEl.value || '').split('/').pop().replace(/\.bin$/, '');
-  formData.append('filename', existingName || file.name.replace(/\.[^.]+$/, ''));
+  // AUDIT-FIX (Nutzer-Meldung: beim Hochladen eines zweiten/neuen Bildes
+  // wurde der Name des Originalbilds ignoriert - stattdessen wurde immer
+  // der schon im Feld stehende alte Name weiterverwendet, z.B. der
+  // Default "logo1.bin" aus config.py DEFAULTS oder der Name/Pfad eines
+  // vorherigen Uploads - wodurch ungewollt eine andere, schon
+  // existierende .bin-Datei überschrieben und der eigentliche
+  // Bildname verworfen wurde). Jetzt wird immer der Name der GERADE
+  // ausgewählten Originaldatei verwendet (Endung durch ".bin" ersetzt,
+  // Bereinigung auf erlaubte Zeichen passiert serverseitig, siehe
+  // web_server.py::_safe_logo_basename()). Wer ein Logo im selben
+  // Kachel-Slot ERSETZEN will, ohne einen neuen Dateinamen in der
+  // Dashboard-Konfiguration eintragen zu müssen, kann die neue PNG-Datei
+  // einfach vorher lokal auf den gewünschten .bin-Namen (ohne Endung)
+  // umbenennen.
+  formData.append('filename', file.name.replace(/\.[^.]+$/, ''));
 
   // Kein Content-Type-Header von Hand setzen - der Browser setzt bei
   // FormData automatisch "multipart/form-data; boundary=..." korrekt,
@@ -230,6 +234,130 @@ function addHaRow() {
   wirePositionGrid(block.querySelector('.layout-row'));
 }
 
+// "+ Balkendiagramm/Liniendiagramm hinzufügen" (Nutzerwunsch) - dasselbe
+// Grundprinzip wie addHaRow() oben (beliebig oft instanziierbarer Typ,
+// daher kein fester Katalog-Eintrag), aber MIT einem vollen data-widget-
+// JSON von Anfang an (statt der isHa-Sonderbehandlung in
+// saveDashboardLayout()) - so läuft ein neu hinzugefügtes Diagramm beim
+// Speichern über exakt denselben Code-Pfad wie ein vom Server bereits
+// gerenderter Diagramm-Block (JSON.parse(dataset.widget) +
+// applyWidgetDetails()), keine Sonderfälle nötig.
+function addChartRow(chartType) {
+  const typeLabel = chartType === 'bar_chart' ? 'Balkendiagramm' : 'Liniendiagramm';
+  const widget = {
+    id: 'chart_' + Date.now().toString(36),
+    type: chartType, title: '', position: 'r1-c1', col_span: 1, row_span: 1,
+    enabled: true, sensor: 'internal', metric: 'temp_c', range_s: 3600,
+  };
+  const sensorOptions = Object.entries(PAGE_DATA.chartSensors)
+    .map(([k, v]) => '<option value="' + k + '"' + (k === widget.sensor ? ' selected' : '') + '>' + v + '</option>').join('');
+  const metricOptions = Object.entries(PAGE_DATA.chartMetrics)
+    .map(([k, v]) => '<option value="' + k + '"' + (k === widget.metric ? ' selected' : '') + '>' + v + '</option>').join('');
+  const rangeOptions = PAGE_DATA.chartRanges
+    .map(([seconds, label]) => '<option value="' + seconds + '"' + (seconds === widget.range_s ? ' selected' : '') + '>' + label + '</option>').join('');
+
+  const block = document.createElement('div');
+  block.className = 'widget-block';
+  block.dataset.widget = JSON.stringify(widget);
+  block.innerHTML =
+    '<div class="layout-row" data-cols="' + PAGE_DATA.cols + '" data-rows="' + PAGE_DATA.rows + '" data-ha="false">' +
+    '<input type="text" class="title-input" value="" placeholder="Titel (optional)" style="width:170px;">' +
+    '<div class="layout-row-label">' + typeLabel + '</div>' +
+    '<div class="widget-controls-col">' +
+    '<label class="layout-checkbox"><input type="checkbox" class="enabled-cb" checked>an</label>' +
+    '<div class="span-radio-group" data-type-max="2"><label class="span-option">' +
+    '<input type="radio" class="span-radio" name="span_' + widget.id + '" value="1" checked>1x</label></div>' +
+    '<div class="row-span-radio-group" data-type-max="2"><label class="span-option">' +
+    '<input type="radio" class="row-span-radio" name="rowspan_' + widget.id + '" value="1" checked>1x</label></div>' +
+    '</div>' +
+    '<div class="pos-grid-wrap">' + buildPositionGridHtml(PAGE_DATA.cols, PAGE_DATA.rows, 'r1-c1') + '</div>' +
+    '<button type="button" class="remove secondary" onclick="this.closest(\'.widget-block\').remove()">&times;</button>' +
+    '</div>' +
+    '<details class="widget-details" open>' +
+    '<summary>Sensor, Messgröße &amp; Zeitraum</summary>' +
+    '<div class="row">' +
+    '<div><label>Sensor</label><select class="f-chart-sensor">' + sensorOptions + '</select></div>' +
+    '<div><label>Messgröße</label><select class="f-chart-metric">' + metricOptions + '</select></div>' +
+    '<div><label>Zeitraum</label><select class="f-chart-range">' + rangeOptions + '</select></div>' +
+    '</div>' +
+    '</details>';
+
+  let targetBody = null;
+  document.querySelectorAll('.widget-category summary').forEach(summary => {
+    if (summary.textContent.indexOf('Diagramme') !== -1) {
+      targetBody = summary.parentElement.querySelector('.category-body');
+    }
+  });
+  (targetBody || document.getElementById('dashboard-layout-rows')).appendChild(block);
+  const row = block.querySelector('.layout-row');
+  wirePositionGrid(row);
+  row.querySelector('.position-select').addEventListener('change', () => {
+    recomputeSpanOptions(row);
+    recomputeRowSpanOptions(row);
+  });
+  // Sofort auf 1x/2x aufklappen (statt erst beim ersten Positionswechsel) -
+  // der Radio-"name" oben ist schon eindeutig genug (enthält widget.id),
+  // recomputeSpanOptions() ersetzt ihn beim ersten Aufruf ohnehin 1:1.
+  recomputeSpanOptions(row);
+  recomputeRowSpanOptions(row);
+}
+
+// "+ Differenzdruck hinzufügen" (Nutzerwunsch: Luftdruck Extern 1 vs.
+// Extern 2 gegenüberstellen) - gleiches Grundprinzip wie addChartRow()
+// oben, aber ohne Sensor/Messgröße-Auswahl (fester Aufbau, siehe
+// web_server.py::_widget_details_html()).
+function addPressureDiffRow() {
+  const widget = {
+    id: 'pdiff_' + Date.now().toString(36),
+    type: 'pressure_diff', title: '', position: 'r1-c1', col_span: 1, row_span: 1,
+    enabled: true, range_s: 3600,
+  };
+  const rangeOptions = PAGE_DATA.chartRanges
+    .map(([seconds, label]) => '<option value="' + seconds + '"' + (seconds === widget.range_s ? ' selected' : '') + '>' + label + '</option>').join('');
+
+  const block = document.createElement('div');
+  block.className = 'widget-block';
+  block.dataset.widget = JSON.stringify(widget);
+  block.innerHTML =
+    '<div class="layout-row" data-cols="' + PAGE_DATA.cols + '" data-rows="' + PAGE_DATA.rows + '" data-ha="false">' +
+    '<input type="text" class="title-input" value="" placeholder="Titel (optional)" style="width:170px;">' +
+    '<div class="layout-row-label">Differenzdruck</div>' +
+    '<div class="widget-controls-col">' +
+    '<label class="layout-checkbox"><input type="checkbox" class="enabled-cb" checked>an</label>' +
+    '<div class="span-radio-group" data-type-max="2"><label class="span-option">' +
+    '<input type="radio" class="span-radio" name="span_' + widget.id + '" value="1" checked>1x</label></div>' +
+    '<div class="row-span-radio-group" data-type-max="2"><label class="span-option">' +
+    '<input type="radio" class="row-span-radio" name="rowspan_' + widget.id + '" value="1" checked>1x</label></div>' +
+    '</div>' +
+    '<div class="pos-grid-wrap">' + buildPositionGridHtml(PAGE_DATA.cols, PAGE_DATA.rows, 'r1-c1') + '</div>' +
+    '<button type="button" class="remove secondary" onclick="this.closest(\'.widget-block\').remove()">&times;</button>' +
+    '</div>' +
+    '<details class="widget-details" open>' +
+    '<summary>Zeitraum</summary>' +
+    '<div class="row">' +
+    '<div><label>Zeitraum</label><select class="f-chart-range">' + rangeOptions + '</select></div>' +
+    '</div>' +
+    '<div class="hint">Zeigt immer die Luftdruck-Differenz zwischen "Extern 1" und "Extern 2" ' +
+    '(siehe <a href="/sensors">/sensors</a>) - kein Sensor/Messgröße-Feld nötig.</div>' +
+    '</details>';
+
+  let targetBody = null;
+  document.querySelectorAll('.widget-category summary').forEach(summary => {
+    if (summary.textContent.indexOf('Diagramme') !== -1) {
+      targetBody = summary.parentElement.querySelector('.category-body');
+    }
+  });
+  (targetBody || document.getElementById('dashboard-layout-rows')).appendChild(block);
+  const row = block.querySelector('.layout-row');
+  wirePositionGrid(row);
+  row.querySelector('.position-select').addEventListener('change', () => {
+    recomputeSpanOptions(row);
+    recomputeRowSpanOptions(row);
+  });
+  recomputeSpanOptions(row);
+  recomputeRowSpanOptions(row);
+}
+
 function debounce(fn, ms) {  let t;
   return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
 }
@@ -326,8 +454,19 @@ function applyWidgetDetails(widget, block) {
     widget.days_ahead = parseInt(block.querySelector('.f-days-ahead').value || '14', 10);
   } else if (type === 'elbe_pegel') {
     widget.station_name = block.querySelector('.f-station-name').value.trim();
-  } else if (type === 'climate_ext' || type === 'pc_status') {
+  } else if (type === 'climate_ext' || type === 'pc_status' || type === 'server_status' || type === 'dc_monitor' ||
+             type === 'dc_monitor_light') {
+    // AUDIT-FIX: 'server_status' fehlte hier - das eigene base_url-Feld
+    // dieses Widgets (siehe web_server.py::_widget_details_html(),
+    // ".f-base-url"-Select im server_status-Zweig) wurde dadurch beim
+    // Speichern nie aus dem Eingabefeld übernommen, sondern blieb immer
+    // auf dem Wert von data-widget zum Zeitpunkt des Seitenaufbaus stehen
+    // - eine neu eingetragene Server-Adresse ging beim Klick auf "Alles
+    // speichern" also stillschweigend wieder verloren.
     widget.base_url = block.querySelector('.f-base-url').value.trim();
+    // Eigener Kachel-Titel für die KI-Widgets (Typ dc_monitor / dc_monitor_light) (leer = Standardtitel auf dem Tab5)
+    const dcTitle = block.querySelector('.f-title');
+    if (dcTitle) widget.title = dcTitle.value.trim().slice(0, 24);
   } else if (type === 'logo') {
     widget.file = block.querySelector('.f-file').value.trim();
   } else if (type === 'compliments') {
@@ -347,6 +486,20 @@ function applyWidgetDetails(widget, block) {
     widget.alarm_gap_ms = parseInt(block.querySelector('.f-alarm-gap-ms').value, 10);
     widget.alarm_repeats = parseInt(block.querySelector('.f-alarm-repeats').value, 10);
     widget.alarm_volume_percent = parseInt(block.querySelector('.f-alarm-volume').value, 10);
+  } else if (type === 'bar_chart' || type === 'line_chart') {
+    widget.sensor = block.querySelector('.f-chart-sensor').value;
+    widget.metric = block.querySelector('.f-chart-metric').value;
+    widget.range_s = parseInt(block.querySelector('.f-chart-range').value, 10);
+    const titleEl = block.querySelector('.title-input');
+    if (titleEl) widget.title = titleEl.value.trim();
+  } else if (type === 'pressure_diff') {
+    // Fester Aufbau (immer Extern 1 vs. Extern 2, siehe
+    // web_server.py::_widget_details_html()) - nur Zeitraum + optionaler
+    // Titel sind hier wählbar, kein Sensor/Messgröße-Feld wie bei
+    // bar_chart/line_chart.
+    widget.range_s = parseInt(block.querySelector('.f-chart-range').value, 10);
+    const titleEl = block.querySelector('.title-input');
+    if (titleEl) widget.title = titleEl.value.trim();
   } else if (type === 'relay_pair') {
     // Zwei frei beschriftbare Relais-Labels, direkt in der Zeile selbst
     // (nicht in einer aufklappbaren Details-Sektion) - siehe

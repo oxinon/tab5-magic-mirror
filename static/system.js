@@ -40,9 +40,9 @@ function modeLabel(mode) {
 function updateWifiStatus() {
   return fetch('/api/wifi-status').then(r => r.json()).then(s => {
     let html = '<div class="metric-grid">' +
-      '<div class="metric"><div class="label">Modus</div><div class="value">' + modeLabel(s.mode) + '</div></div>' +
-      '<div class="metric"><div class="label">Netzwerk</div><div class="value">' + escHtml(s.ssid || '-') + '</div></div>' +
-      '<div class="metric"><div class="label">IP-Adresse</div><div class="value">' + escHtml(s.ip || '-') + '</div></div>';
+      '<div class="metric"><div class="label">Modus</div><div class="value small">' + modeLabel(s.mode) + '</div></div>' +
+      '<div class="metric"><div class="label">Netzwerk</div><div class="value small">' + escHtml(s.ssid || '-') + '</div></div>' +
+      '<div class="metric"><div class="label">IP-Adresse</div><div class="value small">' + escHtml(s.ip || '-') + '</div></div>';
     if (s.rssi != null) {
       html += '<div class="metric"><div class="label">Signal</div><div class="value">' + s.rssi + ' dBm</div></div>';
     }
@@ -132,17 +132,20 @@ function saveWebPassword() {
   }).catch(() => { status.textContent = 'Gerät nicht erreichbar.'; });
 }
 
-function saveServerSettings() {
-  const enabled = document.getElementById('server-enabled').checked;
-  const baseUrl = document.getElementById('server-base-url').value;
-  fetch('/server/save', {
-    method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-    body: 'enabled=' + (enabled ? '1' : '0') + '&base_url=' + encodeURIComponent(baseUrl),
+function saveWledDevices() {
+  let body = '';
+  for (let i = 1; i <= 4; i++) {
+    if (i > 1) body += '&';
+    body += 'wled' + i + '_base_url=' + encodeURIComponent(document.getElementById('wled' + i + '-base-url').value) +
+      '&wled' + i + '_enabled=' + (document.getElementById('wled' + i + '-enabled').checked ? '1' : '0');
+  }
+  fetch('/system/wled-lights', {
+    method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: body,
   }).then(r => r.json()).then(() => {
-    document.getElementById('server-save-status').textContent =
-      'Gespeichert - wirkt innerhalb ca. 1s ohne Neustart.';
+    document.getElementById('wled-save-status').textContent =
+      'Gespeichert um ' + new Date().toLocaleTimeString() + ' - wirkt erst nach einem Neustart.';
   }).catch(() => {
-    document.getElementById('server-save-status').textContent = 'Gerät nicht erreichbar.';
+    document.getElementById('wled-save-status').textContent = 'Gerät nicht erreichbar.';
   });
 }
 

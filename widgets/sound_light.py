@@ -1,6 +1,9 @@
 """
 Domänen-Logik für die Akustik-Ampel (Schallpegel): Schwellwerte auf Basis
-der 0-100-Pseudo-dB-Skala aus sensors/microphone.py. Gleiche Kreis-
+des geschätzten dB-Werts aus sensors/microphone.py (dBFS + CAL_OFFSET_DB,
+grob an eine Handy-Messapp angelehnt: stiller Raum ca. 30-40 dB, Gespräch
+ca. 55-65 dB, laut ab ca. 70 dB). Dieselben Grenzen wie das Lärmpegel-
+Widget (screens/dashboard.py, NOISE_QUIET_DB/NOISE_LOUD_DB). Gleiche Kreis-
 Darstellung wie die Luftqualitäts-Ampel (siehe widgets/traffic_light.py).
 
 Farbe UND Text werden bei jedem set_level()-Aufruf frisch aus COLORS/
@@ -13,9 +16,9 @@ from i18n import STRINGS
 from widgets.traffic_light import TrafficLight
 
 THRESHOLDS = {
-    "quiet": 40,     # < 40   -> grün (leise/normal fürs Meeting)
-    "moderate": 70,  # 40-69  -> amber
-    # >= 70              -> rot (laut)
+    "quiet": 55,     # < 55 dB  -> grün (ruhiger Raum)
+    "moderate": 70,  # 55-69 dB -> amber (Gespräch, Musik)
+    # >= 70 dB             -> rot (laut)
 }
 
 

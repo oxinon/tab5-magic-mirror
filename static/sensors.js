@@ -1,106 +1,31 @@
-// JS für die Sensor-Dashboard-Seite ("/sensors", siehe web_server.py::
-// _sensors_page_html()/SENSORS_BODY). Ausgelagert aus einem Python-String
-// (Optimierungs-Backlog Punkt 5/7, siehe HANDOFF.md). Erwartet
-// window.PAGE_DATA.externalSources (siehe kleines Inline-Script direkt
-// vor dieser Datei im HTML - der einzige pro Seitenaufruf wirklich
-// dynamische Wert hier) und dass Chart.js bereits geladen ist (siehe
-// "/static/chart.min.js", Optimierungs-Backlog Punkt 1).
+// JS für die Sensor-Seite ("/sensors", siehe web_server.py::SENSORS_BODY).
+// Nur Live-Werte und Einstellungen - keine Diagramme und kein CSV-Export
+// mehr (Messwerte hält das Tab5 nur noch im RAM für die Diagramm-Widgets,
+// max. 6 h). Erwartet window.PAGE_DATA.externalSources (Inline-Script im
+// HTML) sowie escHtml()/pollEvery() aus csrf.js.
 
-// Eine Farbe pro konfigurierter externer Quelle, in der Reihenfolge von
-// config.json::room_sensor.external_sources (nur Quellen mit gesetzter
-// base_url). Analog zur Farbabstufung im Tab5-eigenen
-// sensor_history_screen.py::_blend_white() - je "weiter hinten", desto
-// heller/blauer, damit lokal vs. extern 1 vs. extern 2 auf einen Blick
-// unterscheidbar bleiben.
 const EXTERNAL_SOURCES = PAGE_DATA.externalSources;
-const EXTERNAL_COLORS = ['#3d7fff', '#7fa8ff'];
-
-const chartDefaults = {
-  responsive: true, maintainAspectRatio: false, animation: false,
-  interaction: {intersect: false},
-  plugins: {legend: {labels: {color: '#ccc', boxWidth: 12, font: {size: 11}}}},
-  scales: {
-    x: {ticks: {color: '#888', maxTicksLimit: 6, font: {size: 10}}, grid: {color: '#2a2d35'}},
-    y: {ticks: {color: '#888', font: {size: 10}}, grid: {color: '#2a2d35'}}
-  }
-};
-
-function makeLineChart(elId, label, color) {
-  return new Chart(document.getElementById(elId), {
-    type: 'line',
-    data: {labels: [], datasets: [{label: label, data: [], borderColor: color,
-      backgroundColor: 'transparent', tension: 0.2, pointRadius: 0}]},
-    options: chartDefaults,
-  });
-}
-
-function addChartDataset(chart, label, color) {
-  chart.data.datasets.push({label: label, data: [], borderColor: color,
-    backgroundColor: 'transparent', tension: 0.2, pointRadius: 0});
-  return chart.data.datasets.length - 1;
-}
-
-const tempChart = makeLineChart('chart-temp', 'Temperatur (°C)', '#c9a15a');
-const humidityChart = makeLineChart('chart-humidity', 'Luftfeuchtigkeit (%)', '#5aa9c9');
-const iaqChart = makeLineChart('chart-iaq', 'Luftqualitäts-Score', '#7fae7a');
-const soundChart = makeLineChart('chart-sound', 'Schallpegel', '#f5b942');
-const accelChart = makeLineChart('chart-accel', 'Beschleunigung |a| (g)', '#b96a5a');
-const ALL_CHARTS = [tempChart, humidityChart, iaqChart, soundChart, accelChart];
-
-// Pro konfigurierter externer Quelle (0-2, siehe EXTERNAL_SOURCES oben)
-// je einen zusätzlichen Datensatz auf den drei betroffenen Grafiken -
-// NUR Live-Punkte (kein Eintrag in /api/history, da externe Quellen
-// nicht auf der Tab5-SD-Karte mitgeloggt werden), füllt sich also erst,
-// während die Seite geöffnet ist, ohne rückwirkende Historie.
-const externalChartIdx = EXTERNAL_SOURCES.map((src, i) => ({
-  temp: addChartDataset(tempChart, src.name, EXTERNAL_COLORS[i % EXTERNAL_COLORS.length]),
-  humidity: addChartDataset(humidityChart, src.name, EXTERNAL_COLORS[i % EXTERNAL_COLORS.length]),
-  iaq: addChartDataset(iaqChart, src.name, EXTERNAL_COLORS[i % EXTERNAL_COLORS.length]),
-}));
-
-function timeLabel(ts) { return new Date(ts * 1000).toTimeString().slice(0, 5); }
-
-function loadHistory() {
-  const hours = document.getElementById('hours-select').value;
-  fetch('/api/history?hours=' + hours).then(r => r.json()).then(rows => {
-    const labels = rows.map(r => timeLabel(r.timestamp));
-    tempChart.data.labels = labels; tempChart.data.datasets[0].data = rows.map(r => r.temp_c);
-    humidityChart.data.labels = labels; humidityChart.data.datasets[0].data = rows.map(r => r.humidity);
-    iaqChart.data.labels = labels; iaqChart.data.datasets[0].data = rows.map(r => r.iaq_score);
-    soundChart.data.labels = labels; soundChart.data.datasets[0].data = rows.map(r => r.sound_db);
-    accelChart.data.labels = labels; accelChart.data.datasets[0].data = rows.map(r => r.accel_magnitude);
-    ALL_CHARTS.forEach(c => c.update('none'));
-  }).catch(() => {});
-}
-
-function appendLivePoint(chart, value, datasetIdx) {
-  if (value == null) return;
-  const idx = datasetIdx || 0;
-  if (idx === 0) chart.data.labels.push(timeLabel(Date.now() / 1000));
-  chart.data.datasets[idx].data.push(value);
-  const maxLen = chart.data.labels.length;
-  if (chart.data.datasets[idx].data.length > maxLen) {
-    chart.data.datasets[idx].data.shift();
-  }
-  if (idx === 0 && chart.data.labels.length > 300) {
-    chart.data.labels.shift();
-    chart.data.datasets.forEach(ds => { if (ds.data.length > 300) ds.data.shift(); });
-  }
-  chart.update('none');
-}
+// Farbe steht für die QUELLE (gleiche Zuordnung wie im gemeinsamen Design):
+// Lokal = --s1, Extern 1 = --s2, Extern 2 = --s3.
+const SOURCE_DOT = {local: 'var(--s1)', remote: 'var(--muted)', ext: ['var(--s2)', 'var(--s3)']};
 
 function metricHtml(label, value, unit) {
   return '<div class="metric"><div class="label">' + label + '</div><div class="value">' +
     (value != null ? value : '-') + (unit || '') + '</div></div>';
 }
 
-function sourceBlockHtml(title, reading) {
+function sourceLabelHtml(title, dot) {
+  return '<span class="source-label">' + (dot ? '<span class="dot" style="background:' + dot + '"></span>' : '') +
+    escHtml(title) + '</span>';
+}
+
+function sourceBlockHtml(title, reading, dot) {
   if (!reading) return '';
   if (!reading.ok) {
-    return '<span class="source-label">' + escHtml(title) + '</span><div class="hint">nicht verfügbar' +
-      (reading.msg ? (': ' + escHtml(reading.msg)) : '') + '</div>';
+    return sourceLabelHtml(title, dot) + '<div class="hint"><span class="pill warn"><i>!</i>nicht verfügbar</span>' +
+      (reading.msg ? (' ' + escHtml(reading.msg)) : '') + '</div>';
   }
-  return '<span class="source-label">' + escHtml(title) + '</span><div class="metric-grid">' +
+  return sourceLabelHtml(title, dot) + '<div class="metric-grid">' +
     metricHtml('Temperatur', reading.temp_c != null ? reading.temp_c.toFixed(1) : null, '°C') +
     metricHtml('Feuchte', reading.humidity != null ? reading.humidity.toFixed(0) : null, '%') +
     metricHtml('Luftdruck', reading.pressure_hpa != null ? reading.pressure_hpa.toFixed(0) : null, ' hPa') +
@@ -112,12 +37,19 @@ function updateStatus() {
   const statusRequest = fetch('/api/status').then(r => r.json()).then(s => {
     let html = '';
     const air = s.air || {};
-    if (air.local) html += sourceBlockHtml('Lokal (BME688)', air.local);
-    if (air.remote) html += sourceBlockHtml('Remote (T-Display-S3)', air.remote);
-    html += '<span class="source-label">Akustik / Beschleunigung</span><div class="metric-grid">' +
-      metricHtml('Schallpegel', s.mic && s.mic.ok && s.mic.db != null ? s.mic.db.toFixed(0) : null) +
-      metricHtml('Beschleunigung', s.accel && s.accel.ok && s.accel.magnitude != null ? s.accel.magnitude.toFixed(2) : null, 'g') +
-      metricHtml('Erschütterung', s.accel && s.accel.ok ? (s.accel.quake.triggered ? 'JA' : 'nein') : null) +
+    if (air.local) html += sourceBlockHtml('Lokal (BME688)', air.local, SOURCE_DOT.local);
+    if (air.remote) html += sourceBlockHtml('Remote (T-Display-S3)', air.remote, SOURCE_DOT.remote);
+    // Erschütterung als Status-Pill (Symbol + Text, nie nur Farbe).
+    let quake = null;
+    if (s.accel && s.accel.ok && s.accel.quake) {
+      quake = s.accel.quake.triggered ? '<span class="pill bad"><i>!</i>Erschütterung</span>'
+                                      : '<span class="pill ok"><i>\u2713</i>ruhig</span>';
+    }
+    html += sourceLabelHtml('Akustik / Beschleunigung', SOURCE_DOT.local) + '<div class="metric-grid">' +
+      metricHtml('Schallpegel', s.mic && s.mic.ok && s.mic.db != null ? s.mic.db.toFixed(0) : null, ' dB') +
+      metricHtml('Beschleunigung', s.accel && s.accel.ok && s.accel.magnitude != null ? s.accel.magnitude.toFixed(2) : null, ' g') +
+      '<div class="metric"><div class="label">Erschütterung</div><div class="value small" style="margin-top:6px;">' +
+        (quake || '-') + '</div></div>' +
       '</div>';
     document.getElementById('live-local').innerHTML = html;
 
@@ -125,15 +57,6 @@ function updateStatus() {
     if (localAir && localAir.ok && localAir.iaq_confidence != null) {
       document.getElementById('iaq-confidence').textContent = localAir.iaq_confidence.toFixed(0) + '%';
     }
-
-    const primaryAir = (air.local && air.local.ok) ? air.local : air.remote;
-    if (primaryAir && primaryAir.ok) {
-      appendLivePoint(tempChart, primaryAir.temp_c);
-      appendLivePoint(humidityChart, primaryAir.humidity);
-      appendLivePoint(iaqChart, primaryAir.iaq_score);
-    }
-    if (s.mic && s.mic.ok) appendLivePoint(soundChart, s.mic.db);
-    if (s.accel && s.accel.ok) appendLivePoint(accelChart, s.accel.magnitude);
   }).catch(() => {});
 
   // Externe Quellen (0-2, siehe EXTERNAL_SOURCES oben) - eigener Abruf,
@@ -145,12 +68,7 @@ function updateStatus() {
   const externalRequest = fetch('/api/external-sensors-status').then(r => r.json()).then(list => {
     let html = '';
     list.forEach((reading, i) => {
-      html += sourceBlockHtml(reading.name || ('Extern ' + (i + 1)), reading);
-      if (reading.ok && externalChartIdx[i]) {
-        appendLivePoint(tempChart, reading.temp_c, externalChartIdx[i].temp);
-        appendLivePoint(humidityChart, reading.humidity, externalChartIdx[i].humidity);
-        appendLivePoint(iaqChart, reading.iaq_score, externalChartIdx[i].iaq);
-      }
+      html += sourceBlockHtml(reading.name || ('Extern ' + (i + 1)), reading, SOURCE_DOT.ext[i] || 'var(--muted)');
     });
     document.getElementById('live-external').innerHTML = html;
   }).catch(() => {
@@ -161,18 +79,16 @@ function updateStatus() {
 
 function saveSettings() {
   const mode = document.getElementById('mode-select').value;
-  const hours = document.getElementById('hours-select').value;
   const iaqMode = document.getElementById('iaq-mode-select').value;
-  const sdLogInterval = document.getElementById('sd-log-interval').value;
   fetch('/save', {
     method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-    body: 'mode=' + encodeURIComponent(mode) + '&web_chart_hours=' + encodeURIComponent(hours) +
-      '&iaq_baseline_mode=' + encodeURIComponent(iaqMode) +
-      '&sd_log_interval_s=' + encodeURIComponent(sdLogInterval),
+    body: 'mode=' + encodeURIComponent(mode) + '&iaq_baseline_mode=' + encodeURIComponent(iaqMode),
   }).then(r => r.json()).then(() => {
-    document.getElementById('save-status').textContent =
-      'Gespeichert um ' + new Date().toLocaleTimeString() + ' - wirkt sofort, kein Neustart nötig.';
-    loadHistory();
+    const t = 'Gespeichert um ' + new Date().toLocaleTimeString() + ' - wirkt sofort, kein Neustart nötig.';
+    ['save-status', 'iaq-save-status'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = t;
+    });
   }).catch(() => {
     document.getElementById('save-status').textContent = 'Gerät nicht erreichbar.';
   });
@@ -201,6 +117,81 @@ function saveSensorOffsets() {
   });
 }
 
-loadHistory();
+function saveExternalSources() {
+  const body = 'ext1_name=' + encodeURIComponent(document.getElementById('ext1-name').value) +
+    '&ext1_base_url=' + encodeURIComponent(document.getElementById('ext1-base-url').value) +
+    '&ext1_enabled=' + (document.getElementById('ext1-enabled').checked ? '1' : '0') +
+    '&ext2_name=' + encodeURIComponent(document.getElementById('ext2-name').value) +
+    '&ext2_base_url=' + encodeURIComponent(document.getElementById('ext2-base-url').value) +
+    '&ext2_enabled=' + (document.getElementById('ext2-enabled').checked ? '1' : '0');
+  fetch('/external-sources/save', {
+    method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: body,
+  }).then(r => r.json()).then(() => {
+    document.getElementById('external-sources-save-status').textContent =
+      'Gespeichert um ' + new Date().toLocaleTimeString() + ' - wirkt erst nach einem Neustart (/system).';
+  }).catch(() => {
+    document.getElementById('external-sources-save-status').textContent = 'Gerät nicht erreichbar.';
+  });
+}
+
+// --- Differenzdruck + Mikrofon ----------------------------------------
+function fmt(v, n) { return v == null ? '--' : Number(v).toFixed(n); }
+function kv(label, value) { return '<div class="kv"><span>' + label + '</span><span>' + value + '</span></div>'; }
+function setStatus(id, text, bad) {
+  const el = document.getElementById(id);
+  el.textContent = text;
+  el.style.borderLeftColor = bad ? 'var(--critical)' : '';
+}
+let extrasLoaded = false;
+
+function loadExtras(withConfig) {
+  return fetch('/api/sensor-extras').then(r => r.json()).then(d => {
+    const dp = d.diff || {};
+    document.getElementById('dp-status').innerHTML = dp.ok
+      ? kv('Differenzdruck', '<b>' + (dp.dp_pa >= 0 ? '+' : '') + fmt(dp.dp_pa, 1) + ' Pa</b>') +
+        kv('Rohwert', fmt(dp.raw_pa, 2) + ' Pa') + kv('Nullpunkt', fmt(dp.zero_offset_pa, 2) + ' Pa')
+      : '<span class="pill warn"><i>!</i>keine Daten</span> <span class="hint">' + escHtml(dp.msg || '') + '</span>';
+    const nz = d.noise || {};
+    document.getElementById('noise-status').innerHTML = nz.ok
+      ? kv('Pegel', '<b>' + fmt(nz.db, 1) + ' dB</b>') + kv('Spitze seit Start/Reset', fmt(nz.peak_db, 1) + ' dB')
+      : '<span class="pill warn"><i>!</i>keine Messung</span> <span class="hint">' + escHtml(nz.msg || '') + '</span>';
+    if (withConfig || !extrasLoaded) {
+      const c = d.config || {}, dc = c.diff || {}, nc = c.noise || {};
+      document.getElementById('dp-invert').checked = !!dc.invert;
+      document.getElementById('dp-zero').value = dc.zero_offset_pa || 0;
+      document.getElementById('noise-cal').value = nc.calibration_offset_db != null ? nc.calibration_offset_db : 100;
+      document.getElementById('api-public').checked = !!c.api_data_public;
+      extrasLoaded = true;
+    }
+  }).catch(() => {});
+}
+
+function extrasPost(url, body, statusId) {
+  return fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})
+    .then(r => r.json()).then(r => {
+      setStatus(statusId, r.msg || (r.ok ? 'OK' : 'Fehler'), !r.ok);
+      return loadExtras(true);
+    }).catch(() => setStatus(statusId, 'Gerät nicht erreichbar.', true));
+}
+
+function extrasSave(statusId) {
+  if (!extrasLoaded) return;
+  const num = (id, def) => { const v = parseFloat(document.getElementById(id).value); return isNaN(v) ? def : v; };
+  extrasPost('/sensor-extras/save', {
+    invert: document.getElementById('dp-invert').checked,
+    zero_offset_pa: num('dp-zero', 0),
+    calibration_offset_db: num('noise-cal', 100),
+    api_data_public: document.getElementById('api-public').checked,
+  }, statusId);
+}
+
+function extrasCalibrate() {
+  const v = parseFloat(document.getElementById('noise-ref').value);
+  if (isNaN(v)) { setStatus('noise-save-status', 'Bitte einen Referenzpegel eintragen.', true); return; }
+  extrasPost('/api/noise-calibrate', {reference_db: v}, 'noise-save-status');
+}
+
 updateStatus();
 pollEvery(updateStatus, 5000);
+loadExtras(true);
+pollEvery(() => loadExtras(false), 10000);

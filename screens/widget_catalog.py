@@ -41,6 +41,14 @@ import time
 
 import widget_sources
 import fetch_worker
+try:
+    import ujson as json
+except ImportError:
+    import json
+try:
+    import uasyncio as asyncio
+except ImportError:
+    import asyncio
 import ntp_clock
 import config
 from ascii_text import to_ascii
@@ -53,6 +61,7 @@ from widgets import lv_const
 from widgets.status_bar import StatusBar
 from widgets.clock_widget import ClockWidget
 from widgets.air_quality_light import score_to_level, LEVEL_COLOR_KEY
+from widgets.traffic_light import TrafficLight
 
 try:
     import lvgl as lv
@@ -72,6 +81,21 @@ FETCH_INTERVAL_S = {
     # Daten wichtiger/zeitkritischer sind und kein fremder Server damit
     # belastet wird.
     "server_status": 30,
+    # Nutzerwunsch: ALLE Sensor-Widgets (intern + extern) im 20s-Takt,
+    # passend zu poll_interval_s. Fehlten vorher hier und liefen dadurch
+    # auf dem Default von 300s (5 Minuten):
+    #   climate_ext       - Raumklima eines externen Core2-Sensors
+    #   env_sensor_mirror - Umweltstation (interner BME688 + Beschleunigung)
+    "climate_ext": 20,
+    "env_sensor_mirror": 20,
+    # DC-Monitor-Textwidget (Nutzerwunsch): ebenfalls 20s-Takt
+    "dc_monitor": 20,
+    "dc_monitor_light": 20,
+    # WLED: 20s (Grundtakt) reicht, damit der Status (z.B. per WLED-eigener
+    # App/Automatisierung von außen geändert) einigermaßen zügig ins
+    # Widget zurückgespiegelt wird - eigene Bedienung (Farbrad/Regler)
+    # läuft ohnehin sofort per Hintergrund-POST, siehe _make_wled_handler().
+    "wled_light": 20,
     # pc_status NICHT hier - läuft über einen eigenen, von diesem
     # 20s-Grundtakt entkoppelten 3s-Task (siehe main.py::pc_status_task()
     # und WidgetCatalogScreen.update_pc_status()), da 3 Sekunden mit dem
@@ -99,27 +123,163 @@ _BACKGROUND_FETCHERS = {
     "weather": lambda screen, parts: widget_sources.fetch_weather(parts["cfg"]),
     "stocks": lambda screen, parts: widget_sources.fetch_stocks(parts["cfg"]),
     "quote": lambda screen, parts: widget_sources.fetch_quote({}),
-    "server_status": lambda screen, parts: screen._safe_get("/api/server-status"),
+    # Eigener direkter Abruf statt der frueheren geteilten ApiClient-
+    # Instanz (cfg["server"], self._safe_get()) - siehe widget_sources.py::
+    # fetch_server_status()-Docstring fuer die Begruendung/den behobenen
+    # "Docker-Widget"-Fehler.
+    "server_status": lambda screen, parts: widget_sources.fetch_server_status(parts["cfg"]),
     "warnings": lambda screen, parts: widget_sources.fetch_warnings(parts["cfg"]),
     "air_quality_mirror": lambda screen, parts: widget_sources.fetch_air_quality(parts["cfg"]),
     "elbe_pegel": lambda screen, parts: widget_sources.fetch_elbe_pegel(parts["cfg"]),
     "ews": lambda screen, parts: widget_sources.fetch_ews({}),
     "defcon": lambda screen, parts: widget_sources.fetch_defcon(parts["cfg"]),
+    # WLED-Lichtsteuerung (Nutzerwunsch: ein Widget, ALLE konfigurierten
+    # WLED-Geräte synchron) - "parts" hier NICHT verwenden (kein Gerät am
+    # Widget selbst konfiguriert), sondern die geteilte Geräteliste vom
+    # Screen (siehe __init__ "wled_devices" und _build_wled_light()).
+    "wled_light": lambda screen, parts: widget_sources.fetch_wled_state(screen.wled_devices),
+    "dc_monitor": lambda screen, parts: widget_sources.fetch_dc_monitor(parts["cfg"]),
+    "dc_monitor_light": lambda screen, parts: widget_sources.fetch_dc_monitor(parts["cfg"]),
 }
+
+# AUDIT-FIX (Backlog-Punkt aus dem Software-Audit: "Backoff-Override
+# generisch für alle _BACKGROUND_FETCHERS-Einträge statt nur zwei - ein
+# einziger zentraler Fix statt Einzelfall-Flicken") - der fetch_worker.py-
+# Default-Backoff (30s..30min, siehe dessen Docstring) ist für einen
+# einzelnen, isolierten Netzwerk-Ausfall gedacht (z.B. eine dauerhaft
+# nicht erreichbare API), nicht für den Sammel-Fall "WLAN war beim Booten
+# oder kurz danach noch nicht verbunden" (siehe main.py::
+# boot_network_task()/set_network_ready()) - DER trifft aber praktisch
+# JEDEN Netzwerk-Fetcher gleichzeitig, nicht nur wled_light/pc_status.
+# Bisher hatten nur diese zwei Kinds einen kurzen Backoff (an zwei
+# verschiedenen Stellen, mit leicht unterschiedlichen Werten) - alle
+# anderen 12 Einträge (Kalender, Wetter, News, Krypto, Aktien, Zitat,
+# Server-Status, Warnungen, Luftqualität, Elbe-Pegel, EWS, DEFCON) blieben
+# nach einem einzelnen fehlgeschlagenen Versuch direkt nach dem Booten bis
+# zu 30 Minuten auf "nicht erreichbar" stehen, obwohl das WLAN oft nur ein
+# paar Sekunden später verbunden war. Jetzt EIN zentraler, für ALLE
+# _BACKGROUND_FETCHERS-Kinds geltender kurzer Backoff (siehe Anwendung in
+# refresh() und update_pc_status() unten) statt der bisherigen
+# Einzelfall-Sonderbehandlung.
+_SHORT_BACKOFF_KWARGS = {"backoff_base_s": 3, "backoff_max_s": 20}
+
+# Access-Point-Modus (kein Heimnetz): der Hintergrund-Thread-Pool
+# (fetch_worker) ist dann absichtlich gesperrt, damit nicht alle Online-
+# Widgets ins Leere laufen. Widgets, deren Server typischerweise IM SELBEN
+# lokalen Netz steht - z.B. der DC-Monitor auf einem PC, der direkt im
+# Access Point des Tab5 hängt - werden dann direkt und nicht blockierend
+# (asyncio, sensor_hub.http_get) abgefragt. main.py setzt local_only_mode
+# auf eine Funktion -> True, solange kein Heimnetz verfügbar ist.
+local_only_mode = None
+LOCAL_DIRECT_KINDS = {
+    # kind -> (URL-Funktion, Parser)
+    "dc_monitor": (widget_sources.dc_monitor_url, widget_sources.parse_dc_monitor),
+    "dc_monitor_light": (widget_sources.dc_monitor_url, widget_sources.parse_dc_monitor),
+}
+
+
+def _split_http_url(url):
+    """"http://host:port/pfad?x" -> ("host:port", "/pfad?x"); None für https."""
+    if not url or not url.startswith("http://"):
+        return None
+    rest = url[7:]
+    i = rest.find("/")
+    if i < 0:
+        return rest, "/"
+    return rest[:i], rest[i:]
 
 # Maximale Spaltenbreite (col_span) je Widget-Typ - nur diese vier profitieren
 # optisch von mehr Breite (längere Schlagzeilen/Zitate/Sprüche bzw. eine
 # größere Uhr); alle anderen bleiben bei 1 (auch wenn config.json von Hand
 # etwas anderes einträgt - siehe Klemmung in _build_widget unten). Für die
 # Web-UI-Positions-Auswahl gilt dasselbe Limit (siehe web_server.py).
-SPAN_LIMITS = {"news": 4, "compliments": 4, "quote": 4, "clock": 2, "todo": 2, "logo": 2}
+SPAN_LIMITS = {"news": 4, "compliments": 4, "quote": 4, "clock": 2, "todo": 2, "logo": 2,
+               # Differenzdruck-Widget (Nutzerwunsch): gleiches Verhalten
+               # wie die anderen Diagramm-Widgets, siehe unten bei
+               # "bar_chart"/"line_chart".
+               "pressure_diff": 2,
+               # Diagramm-Widgets (Nutzerwunsch): sollen sich wie das
+               # Notiz-Widget verhalten - 1x1/2x1/1x2/2x2, siehe
+               # ROW_SPAN_LIMITS unten fuer die Hoehe.
+               # WLED-Widget (Nutzerwunsch): Farbrad braucht Platz, sonst
+               # wird es auf einer 1x1-Kachel zu klein zum Bedienen.
+               # Server-Status/Docker-Widget (Nutzerwunsch): auf einer
+               # 1x1-Kachel sind nur ROWS_PER_PAGE (4) Container gleichzeitig
+               # sichtbar, bei mehr rotiert die Anzeige - auf 2 Kacheln passt
+               # der Name jedes Containers eher komplett hinein, statt
+               # abgeschnitten zu werden. Hinweis: ROWS_PER_PAGE selbst
+               # bleibt unverändert (wird von mehreren Widget-Typen geteilt,
+               # siehe Docstring dort) - eine größere Kachel zeigt also nicht
+               # automatisch MEHR Container gleichzeitig, nur mehr Platz pro
+               # Zeile/insgesamt.
+               "bar_chart": 2, "line_chart": 2, "wled_light": 2, "server_status": 2,
+               "noise_level": 2, "dc_monitor": 2}
 # Analoge Begrenzung für row_span (Nutzerwunsch: Notiz-Widget soll auch
 # nach unten 2 Kacheln nutzen dürfen) - eigenständig von SPAN_LIMITS
-# (Spalten), da beide Richtungen unabhängig sinnvoll sein können. Nur
-# "todo" bisher, da nur dafür angefragt - andere Typen bleiben bei der
-# Standardhöhe von 1 Zeile (kein Eintrag hier = Limit 1, siehe
-# _build_widget()).
-ROW_SPAN_LIMITS = {"todo": 2}
+# (Spalten), da beide Richtungen unabhängig sinnvoll sein können. Andere
+# Typen bleiben bei der Standardhöhe von 1 Zeile (kein Eintrag hier =
+# Limit 1, siehe _build_widget()).
+ROW_SPAN_LIMITS = {"todo": 2, "bar_chart": 2, "line_chart": 2, "wled_light": 2, "server_status": 2,
+                    "pressure_diff": 2, "noise_level": 2, "dc_monitor": 2}
+
+# ---------------------------------------------------------------------------
+# Diagramm-Widgets (Balken-/Liniendiagramm, Nutzerwunsch) - konfigurierbar
+# je Instanz: Sensor (intern/extern 1/extern 2), Messgröße, Zeitraum. Lesen
+# AUSSCHLIESSLICH aus den bereits vorhandenen In-RAM-Ringpuffern (siehe
+# DashboardScreen.__init__: self.history/self.history_long/
+# self.external_histories - dieselben, die main.py auch für /sensors und
+# die Web-UI-Grafiken benutzt) - KEIN eigener Netzwerk-Abruf, deshalb auch
+# NICHT in _BACKGROUND_FETCHERS/FETCH_INTERVAL_S, sondern eigener, lokaler
+# Repaint-Timer unten (CHART_REFRESH_S) über den bereits vorhandenen
+# _start_rotation_timer()-Mechanismus (Hauptthread, aber reine RAM-Arbeit -
+# kein Blockieren durch Netzwerk-I/O, Haupt-Schleifen-Review).
+# ---------------------------------------------------------------------------
+# Nutzerwunsch: 20s statt 30s - passend zum Messtakt (poll_interval_s,
+# Standard 20s), damit jeder neue Messpunkt im nächsten Zyklus erscheint.
+# Der Versatz je Diagramm (0-8s, siehe _start_rotation_timer-Aufruf in
+# _build_chart_widget) bleibt, damit nicht alle gleichzeitig zeichnen.
+CHART_REFRESH_S = 20
+CHART_METRICS = {
+    "temp_c": {"unit": "°C", "fmt": "%.1f", "scale": 10},
+    "humidity": {"unit": "%", "fmt": "%.0f", "scale": 1},
+    "pressure_hpa": {"unit": "hPa", "fmt": "%.0f", "scale": 1},
+    "iaq_score": {"unit": "", "fmt": "%.0f", "scale": 1},
+}
+# Reihenfolge wie im Web-UI-Auswahlfeld (siehe web_server.py).
+CHART_RANGES_S = {
+    "10m": 600, "30m": 1800, "1h": 3600, "2h": 7200,
+    "4h": 14400, "6h": 21600,   # max. 6 h = Länge des RAM-Verlaufs
+}
+# Punktanzahl je nach Kachelbreite (col_span) - eine schmale Kachel hat
+# schlicht nicht genug Pixel für viele Balken/Stützpunkte, siehe CHART_POINTS
+# in screens/sensor_history_screen.py für das gleiche Prinzip auf dem
+# Vollbild-Screen (dort fest 60, hier kleiner, weil die Kachel viel kleiner
+# ist). Balkendiagramme bekommen zusätzlich weniger Punkte als Liniendiagramme
+# (sonst verschmelzen die Balken zu einer nicht mehr unterscheidbaren Fläche).
+CHART_POINTS_BY_SPAN = {1: 10, 2: 20}
+BAR_CHART_POINTS_BY_SPAN = {1: 6, 2: 12}
+
+# AUDIT-FIX (Nutzerwunsch): eigene, einzige Stelle für die Linien-/Balken-
+# farbe der Diagramm-Widgets (bar_chart/line_chart/pressure_diff) - vorher
+# direkt COLORS["accent"] (siehe theme.py), also identisch mit der
+# generellen Akzentfarbe für Titel/Icons überall sonst im UI. Wer NUR die
+# Diagramm-Farbe ändern will, ohne das übrige, bewusst zurückhaltende
+# Farbschema anzufassen, ändert ab jetzt nur noch diesen einen Wert.
+# Startet bewusst mit demselben Ton wie COLORS["accent"], damit sich am
+# bisherigen Aussehen erstmal nichts ändert.
+CHART_LINE_COLOR = COLORS["accent"]
+
+# Differenzdruck-Widget (Nutzerwunsch: Luftdruck Extern 1 vs. Extern 2
+# gegenüberstellen) - eigene Anzeige-Skalierung (0.1 hPa statt der 1 hPa
+# von CHART_METRICS["pressure_hpa"]["scale"]), da eine Differenz meist
+# deutlich kleiner ausfällt als der Absolutwert und sonst auf dem
+# Diagramm kaum sichtbar wäre.
+_PRESSURE_DIFF_SCALE = 10   # 0.1 Pa Auflösung (Werte jetzt in Pa, siehe _repaint_pressure_diff)
+
+# Verlauf des Differenzdruck-ROHWERTS in Pa (main.py::diff_history) -
+# Nullpunkt und Umkehrung aus /sensors -> Differenzdruck werden erst beim
+# Zeichnen angewendet.
+diff_history = None
 
 # Sichtbare Einträge des todo-Widgets je nach (tatsächlich angewandtem,
 # also bereits geklemmtem) row_span: 1 Kachel -> 4, 2 Kacheln -> 9. Bei 2
@@ -159,6 +319,104 @@ def _hex(color_hex):
     return lv.color_hex(int(color_hex.lstrip("#"), 16))
 
 
+def _atom_board_title(board_index):
+    """Vom Nutzer vergebener Name des Atom-Boards (config.json
+    "atom_boards"[i]["name"]) oder None, wenn es noch den Standardnamen
+    "Atom-Switch-N" trägt bzw. nicht konfiguriert ist."""
+    try:
+        boards = config.load().get("atom_boards", [])
+        name = (boards[board_index].get("name") or "").strip() if 0 <= board_index < len(boards) else ""
+    except Exception:
+        return None
+    if not name or name == "Atom-Switch-%d" % (board_index + 1):
+        return None
+    return to_ascii(name)
+
+
+def _set_label_dots(label):
+    """Überlange Texte mit "..." am Ende kürzen (Label braucht feste Höhe) -
+    LVGL 9: lv.label.LONG_MODE.DOTS, ältere Bindings: lv.label.LONG.DOT."""
+    for attr, name in (("LONG_MODE", "DOTS"), ("LONG", "DOT"), ("LONG", "DOTS")):
+        grp = getattr(lv.label, attr, None)
+        mode = getattr(grp, name, None) if grp is not None else None
+        if mode is not None:
+            try:
+                label.set_long_mode(mode)
+                return
+            except Exception:
+                pass
+
+
+def _apply_text_align(label, align):
+    """card.align (je nach widgets/card.py ein String wie "left"/"center"/
+    "right" oder bereits ein lv.TEXT_ALIGN-Wert) auf ein Label anwenden.
+    Unbekannt -> zentriert."""
+    ta = getattr(lv, "TEXT_ALIGN", None)
+    if ta is None:
+        return
+    value = None
+    if isinstance(align, str):
+        value = getattr(ta, align.upper(), None)
+    elif align is not None:
+        # lv.ALIGN-Werte (z.B. TOP_LEFT/LEFT_MID) auf Textausrichtung abbilden
+        al = getattr(lv, "ALIGN", None)
+        groups = (("LEFT", ("TOP_LEFT", "LEFT_MID", "BOTTOM_LEFT")),
+                  ("CENTER", ("TOP_MID", "CENTER", "BOTTOM_MID")),
+                  ("RIGHT", ("TOP_RIGHT", "RIGHT_MID", "BOTTOM_RIGHT")))
+        if al is not None:
+            for text_name, align_names in groups:
+                if any(align == getattr(al, n, object()) for n in align_names):
+                    value = getattr(ta, text_name, None)
+                    break
+        if value is None and align in (getattr(ta, "LEFT", -1), getattr(ta, "CENTER", -1),
+                                       getattr(ta, "RIGHT", -1)):
+            value = align  # schon ein lv.TEXT_ALIGN-Wert
+    if value is None:
+        value = getattr(ta, "CENTER", None)
+    if value is not None:
+        try:
+            label.set_style_text_align(value, 0)
+        except Exception:
+            pass
+
+
+def _size_content():
+    """LV_SIZE_CONTENT - je nach LVGL-Binding-Version unterschiedlich
+    erreichbar (lv.SIZE_CONTENT bzw. lv.SIZE.CONTENT); Fallback ist der
+    LVGL-9-Rohwert (LV_COORD_SPEC(2001))."""
+    val = getattr(lv, "SIZE_CONTENT", None)
+    if val is None:
+        size = getattr(lv, "SIZE", None)
+        val = getattr(size, "CONTENT", None) if size is not None else None
+    if val is None:
+        val = (1 << 29) | 2001
+    return val
+
+
+def _set_label_wrap(label):
+    """Label-Umbruch aktivieren - LVGL 9 (lv.label.LONG_MODE.WRAP) und
+    ältere Bindings (lv.label.LONG.WRAP) abdecken. WRAP ist ohnehin der
+    LVGL-Default, das hier ist nur Absicherung."""
+    for attr in ("LONG_MODE", "LONG"):
+        grp = getattr(lv.label, attr, None)
+        if grp is not None and hasattr(grp, "WRAP"):
+            try:
+                label.set_long_mode(grp.WRAP)
+                return
+            except Exception:
+                pass
+
+
+def _font_line_height(font, fallback):
+    try:
+        return int(font.get_line_height())
+    except Exception:
+        try:
+            return int(font.line_height)
+        except Exception:
+            return fallback
+
+
 def _format_price(value):
     """Ab 1000 keine Nachkommastellen mehr (z.B. "1111$" statt "1111.23$") -
     bei größeren Kursen sind zwei Nachkommastellen nur unnütze Ziffern und
@@ -169,6 +427,47 @@ def _format_price(value):
     return "%.2f" % value
 
 
+def _bucket_indices(n, points):
+    """Teilt die Indizes 0..n-1 in `points` gleich große, lückenlose Buckets
+    - 1:1 dieselbe, bereits auf Hardware verifizierte Logik wie screens/
+    sensor_history_screen.py::SensorHistoryScreen._bucket_indices() (siehe
+    dort für die ausführliche Begründung). Hier als eigenständige
+    Modulfunktion statt eines Imports aus screens/sensor_history_screen.py,
+    um diese Datei nicht zusätzlich von einem (recht schweren, M5Page-
+    bezogenen) Vollbild-Screen-Modul abhängig zu machen - gleiches Prinzip
+    wie die bereits zwischen web_server.py und diesem Modul duplizierten
+    SPAN_LIMITS/ROW_SPAN_LIMITS-Tabellen."""
+    if n <= points:
+        return [[i] for i in range(n)]
+    bucket_size = n / points
+    buckets = []
+    for i in range(points):
+        start = int(i * bucket_size)
+        end = int((i + 1) * bucket_size) or (start + 1)
+        buckets.append(list(range(start, min(end, n))))
+    return buckets
+
+
+def _bucketed_series(rows, buckets, key):
+    """Ein Wert pro Bucket (Durchschnitt vorhandener, nicht-None Werte),
+    fehlende Buckets vor-/rückwärts aufgefüllt - siehe _bucket_indices()
+    für den Grund der Duplizierung; identische Logik wie dort."""
+    raw = []
+    for bucket in buckets:
+        bucket_vals = [rows[i][1].get(key) for i in bucket if rows[i][1].get(key) is not None]
+        raw.append(sum(bucket_vals) / len(bucket_vals) if bucket_vals else None)
+    last_good = None
+    filled = []
+    for v in raw:
+        if v is not None:
+            last_good = v
+        filled.append(last_good)
+    first_good = next((v for v in filled if v is not None), None)
+    if first_good is not None:
+        filled = [v if v is not None else first_good for v in filled]
+    return filled
+
+
 def _sign(x):
     if x is None:
         return 0
@@ -177,13 +476,22 @@ def _sign(x):
 
 class WidgetCatalogScreen:
     def __init__(self, screen_config, api_client, air_sensor_manager=None,
-                 accel_source=None, parent=None, on_menu_pressed=None):
+                 accel_source=None, parent=None, on_menu_pressed=None,
+                 wled_devices=None):
         if not _HAS_LVGL:
             raise RuntimeError("WidgetCatalogScreen benötigt lvgl/m5ui (nur auf der Tab5 verfügbar)")
 
         self.api = api_client
         self.air = air_sensor_manager
         self.accel = accel_source
+        # WLED-Lichtsteuerung (Nutzerwunsch: ein Widget, ALLE Geräte
+        # synchron) - geteilte Geräteliste (main.py liest sie einmal beim
+        # Boot ein, siehe config.py DEFAULTS["wled_lights"]), NICHT pro
+        # Widget konfiguriert. "_wled_desired" ist das "letzter Tipp
+        # gewinnt"-Zwischenspeicher fürs Farbrad/Regler (gleiches Prinzip
+        # wie dashboard.py::_ha_desired), siehe _make_wled_handler().
+        self.wled_devices = wled_devices or []
+        self._wled_desired = {}
 
         self.screen = parent or lv.obj()
         self.screen.set_style_bg_color(_hex(COLORS["bg"]), 0)
@@ -257,12 +565,49 @@ class WidgetCatalogScreen:
             print("WidgetCatalogScreen: unbekannter Widget-Typ %r (id=%r) - übersprungen" % (
                 widget_type, widget_id))
             return
-        if widget_type in ROW_SPAN_LIMITS:
-            # Geklemmten row_span an den Builder weiterreichen (Flache Kopie,
-            # damit das gespeicherte config-Dict nicht verändert wird).
+        if widget_type in ROW_SPAN_LIMITS or widget_type in ("bar_chart", "line_chart"):
+            # Geklemmten row_span/col_span an den Builder weiterreichen
+            # (Flache Kopie, damit das gespeicherte config-Dict nicht
+            # verändert wird). col_span wird bisher nur von den Diagramm-
+            # Widgets gebraucht (Punktanzahl je nach Kachelbreite, siehe
+            # CHART_POINTS_BY_SPAN) - todo braucht das nicht, da seine
+            # Zeilenanzahl bereits aus der tatsächlichen Kartenhöhe
+            # berechnet wird (siehe _todo_rows_for_card()).
             cfg = dict(cfg)
             cfg["_row_span"] = row_span
-        builder(card, cfg)
+            cfg["_col_span"] = col_span
+        if widget_type == "relay_pair" and not cfg.get("title"):
+            # Nutzerwunsch: der im Web-UI (/switches) vergebene Board-Name
+            # ist auch der Kacheltitel auf dem Tab5. Nur wenn wirklich
+            # umbenannt wurde - beim Standardnamen "Atom-Switch-N" bleibt
+            # der bisherige Titel des Builders unverändert.
+            board_name = _atom_board_title(cfg.get("board_index", 0))
+            if board_name:
+                cfg = dict(cfg)
+                cfg["title"] = board_name
+                cfg["board_name"] = board_name
+        try:
+            builder(card, cfg)
+        except Exception as e:
+            # AUDIT-FIX: bisher ungesichert - eine Exception in EINEM
+            # einzelnen _build_<typ>() (z.B. ein neuer, noch nicht auf
+            # jeder Kachelgröße getesteter Diagramm-Typ) riss vorher den
+            # gesamten Konstruktor von DashboardScreen/WidgetCatalogScreen
+            # mit nach unten (siehe Aufrufer in __init__: "for widget_cfg
+            # in ... self._build_widget(widget_cfg)", ohne eigenes
+            # try/except) - der komplette Screen blieb dann unfertig
+            # bzw. der Neuaufbau nach dem Speichern im Web-UI schlug
+            # kommentarlos fehl, was sich für den Nutzer wie "das neue
+            # Widget lässt sich einfach nicht erstellen" anfühlt, obwohl
+            # der Editor selbst korrekt gespeichert hatte. Jetzt: einzelne
+            # kaputte Kachel wird übersprungen (Karte bleibt leer stehen),
+            # alle ÜBRIGEN Widgets werden trotzdem fertig aufgebaut.
+            print("WidgetCatalogScreen: Aufbau von %r (id=%r) fehlgeschlagen:" % (
+                widget_type, widget_id), e)
+            try:
+                card.add_label("Widget-Fehler", font=lv.font_montserrat_24, color=COLORS["red"])
+            except Exception:
+                pass
 
     def _make_rows(self, card, count, font=None):
         """N leere Zeilen-Labels vorab anlegen (für Listen-Widgets) - bei
@@ -886,21 +1231,36 @@ class WidgetCatalogScreen:
             rows.append((dot, name_label))
         self._parts[cfg["id"]] = {
             "kind": "server_status", "summary": summary, "rows": rows,
-            "containers": [], "page": 0,
+            "containers": [], "page": 0, "cfg": cfg,
+            # AUDIT-FIX: "cfg" fehlte hier bisher komplett, obwohl der
+            # Hintergrund-Fetcher (_BACKGROUND_FETCHERS["server_status"])
+            # exakt das über parts["cfg"] braucht (siehe widget_sources.py::
+            # fetch_server_status(widget_cfg) - liest widget_cfg["base_url"]).
+            # Ohne diesen Eintrag warf jeder einzelne Hintergrund-Abruf ein
+            # KeyError("cfg"), das fetch_worker._worker() abfängt und in ein
+            # ganz normal aussehendes "Hintergrund-Abruf fehlgeschlagen: 'cfg'"-
+            # Fehlerergebnis verwandelt (siehe dortigen Except-Block) - das
+            # Widget ging dadurch bei JEDEM Versuch in Backoff und zeigte nie
+            # echte Container-Daten, unabhängig davon, ob der AIDA-SSE-Server
+            # erreichbar war oder nicht. Das war der eigentliche Grund für
+            # das gemeldete "Docker-Widget geht nicht zuverlässig".
         }
         self._start_rotation_timer(cfg["id"], cfg.get("rotation_s", 15),
                                     lambda: self._repaint_pages(cfg["id"], "containers",
                                                                  self._paint_server_page))
 
     def _fetch_server_status(self, parts, data=None):
-        # Über den bestehenden Magic-Mirror-Server-Mechanismus (siehe
-        # config.py "server.enabled"/"server.base_url", api_client.py) -
-        # dafür muss ein Server erreichbar sein, der unter /api/server-status
-        # ein JSON wie {"ok": true, "running": 3, "total": 5, "containers":
-        # [{"name": "...", "status": "running"|"..."}]} liefert (siehe
-        # ursprüngliches Magic-Mirror-3000-Projekt).
+        # AUDIT-FIX: früher über den alten, per Default deaktivierten
+        # Magic-Mirror-Server-Mechanismus (cfg["server"]/ApiClient/
+        # self._safe_get()). Läuft jetzt wie pc_status/climate_ext über
+        # eine eigene, pro Widget konfigurierbare base_url (siehe
+        # widget_sources.py::fetch_server_status()) - dafür muss ein
+        # Server erreichbar sein, der unter /api/server-status ein JSON
+        # wie {"ok": true, "running": 3, "total": 5, "containers": [{"name":
+        # "...", "status": "running"|"..."}]} liefert (siehe
+        # aida_sse_server.py und ursprüngliches Magic-Mirror-3000-Projekt).
         if data is None:
-            data = self._safe_get("/api/server-status")
+            data = widget_sources.fetch_server_status(parts["cfg"])
         if not data or not data.get("ok"):
             parts["summary"].set_text((data or {}).get("msg") or STRINGS["mm.server.unavailable"])
             self._paint_message([n for d, n in parts["rows"]], "")
@@ -932,20 +1292,259 @@ class WidgetCatalogScreen:
                 dot.set_style_bg_color(_hex(COLORS["bg"]), 0)
                 name_label.set_text("")
 
+    # ---- DC-Monitor (Nutzerwunsch: Textwidget für die Micro-Datacenter-
+    # Überwachung, bis 2x2 Kacheln, 20s-Takt) ----
+    # Aufbau: Statuszeile (Status + Health, farbig nach level), Headline
+    # (max. 2 Zeilen) und die KI-/Regel-Kurzfassung als Fließtext, der den
+    # restlichen Platz der Kachel füllt und am Ende mit "..." gekürzt wird.
+    DC_LEVEL_COLORS = ("up", "accent", "amber", "red")   # 0 OK, 1 Beobachten, 2 Warnung, 3 Kritisch
+
+    def _build_dc_monitor(self, card, cfg):
+        # Eigener Titel je Dashboard (Web-UI -> Dashboard -> DC-Monitor -> "Titel der Kachel"); Umlaute werden
+        # wie bei anderen Nutzernamen umgeschrieben, da die Display-Schrift keine Sonderzeichen sicher kann.
+        card.add_title(to_ascii((cfg.get("title") or "").strip()) or "KI-WIDGET", font=lv.font_montserrat_24,
+                       color=COLORS["accent"])
+        font = lv.font_montserrat_24
+        line_h = _font_line_height(font, 27)
+        width = max(card.w - 2 * card.padding, 40)
+        body_h = max(card.h - HEADER_HEIGHT - HEADER_GAP - 2 * card.padding, 60)
+        align = getattr(card, "align", None)
+
+        def _label(color, max_lines):
+            lbl = lv.label(card.content_parent())
+            lbl.set_width(width)
+            lbl.set_style_text_font(font, 0)
+            lbl.set_style_text_color(_hex(COLORS[color]), 0)
+            _apply_text_align(lbl, align)
+            lbl.set_text("")
+            if max_lines:
+                _set_label_wrap(lbl)
+                lbl.set_height(_size_content())
+                lbl.set_style_max_height(line_h * max_lines + 2, 0)
+            card.place(lbl)
+            return lbl
+
+        status = _label("fg_dim", 1)
+        headline = _label("fg", 2)
+        # Fließtext: feste Höhe = Restplatz, "..." am Ende bei Überlänge
+        used = line_h * 3 + 16
+        summary_lines = max(1, (body_h - used) // line_h)
+        summary = lv.label(card.content_parent())
+        summary.set_width(width)
+        summary.set_height(line_h * summary_lines)
+        summary.set_style_text_font(font, 0)
+        summary.set_style_text_color(_hex(COLORS["fg_dim"]), 0)
+        _apply_text_align(summary, align)
+        _set_label_dots(summary)
+        summary.set_text(STRINGS.get("mm.loading", "lade..."))
+        card.place(summary)
+
+        self._parts[cfg["id"]] = {"kind": "dc_monitor", "status": status, "headline": headline,
+                                   "summary": summary, "cfg": cfg}
+
+    def _fetch_dc_monitor(self, parts, data=None):
+        if data is None:
+            data = widget_sources.fetch_dc_monitor(parts["cfg"])
+        if not data or not data.get("ok"):
+            parts["status"].set_style_text_color(_hex(COLORS["fg_faint"]), 0)
+            parts["status"].set_text("nicht verfuegbar")
+            parts["headline"].set_text("")
+            parts["summary"].set_text((data or {}).get("msg") or "keine Daten")
+            return
+        color = COLORS[self.DC_LEVEL_COLORS[data.get("level", 0)]]
+        status_text = data.get("status_text") or ""
+        health = data.get("health")
+        if health is not None:
+            try:
+                status_text = "%s  |  Health %d%%" % (status_text, int(health))
+            except (TypeError, ValueError):
+                pass
+        parts["status"].set_style_text_color(_hex(color), 0)
+        parts["status"].set_text(status_text)
+        parts["headline"].set_style_text_color(_hex(color), 0)
+        parts["headline"].set_text(data.get("headline") or "")
+        parts["summary"].set_text(data.get("summary") or "")
+
+    # ---- DC-Monitor-Ampel (Nutzerwunsch: KI-Einschätzung als Ampel, gleiche
+    # Optik wie Luftqualitäts-/Akustik-Ampel) - Kreis in der Farbe des
+    # Levels mit Status-Text, darunter der Health-Wert als große Zahl.
+    # Dieselbe Datenquelle wie das Text-Widget (GET <base_url>/api/widget). ----
+    def _build_dc_monitor_light(self, card, cfg):
+        card.add_title(to_ascii((cfg.get("title") or "").strip()) or "KI-STATUS", font=lv.font_montserrat_24,
+                       color=COLORS["accent"])
+        light = TrafficLight(card.content_parent(), diameter=58)
+        card.place(light)
+        value = card.add_label("--", font=lv.font_montserrat_48, color=COLORS["fg"])
+        self._parts[cfg["id"]] = {"kind": "dc_monitor_light", "light": light, "value": value, "cfg": cfg}
+        try:
+            light.set(COLORS["fg_faint"], STRINGS.get("mm.loading", "lade..."))
+        except Exception:
+            pass
+
+    def _fetch_dc_monitor_light(self, parts, data=None):
+        if data is None:
+            data = widget_sources.fetch_dc_monitor(parts["cfg"])
+        if not data or not data.get("ok"):
+            parts["light"].set(COLORS["fg_faint"], "nicht verfuegbar")
+            parts["value"].set_text("--")
+            return
+        color = COLORS[self.DC_LEVEL_COLORS[data.get("level", 0)]]
+        parts["light"].set(color, data.get("status_text") or "")
+        health = data.get("health")
+        try:
+            parts["value"].set_text("%d%%" % int(health))
+        except (TypeError, ValueError):
+            parts["value"].set_text("--")
+
     # ---- Warnungen ----
+    # Nutzerwunsch (wie im Magic-Mirror-Projekt): die aktive Meldung
+    # bekommt einen RAHMEN in der Farbe des Ereignisses (amber/rot), der
+    # die komplette Meldung umschließt - auch über ZWEI Zeilen.
+    #
+    # Dynamisch (Nutzerwunsch): Rahmen + Innenabstand kosten Textbreite,
+    # wodurch Meldungen, die vorher genau in 2 Zeilen passten, auf 3
+    # umbrachen. Deshalb wird pro Meldung gemessen und die erste Stufe aus
+    # WARN_LAYOUTS genommen, bei der der Text in WARN_MAX_LINES Zeilen passt:
+    #   1. normaler Rahmen (Abstand 8, Rand 3), Schrift 24
+    #   2. schmaler Rahmen  (Abstand 3, Rand 2), Schrift 24
+    #   3. schmaler Rahmen mit kleinerer Schrift (22/20/18 - nur die, die
+    #      in der Firmware tatsächlich vorhanden sind)
+    # Passt keine Stufe in 2 Zeilen, wächst der Rahmen dynamisch auf 3+
+    # Zeilen (so viele, wie in die Kachel passen), siehe _fit_warning_text().
+    WARN_MAX_LINES = 2
+    WARN_PAD_V = 4
+    # (Innenabstand links/rechts, Randstärke, Schriftname)
+    WARN_LAYOUTS = (
+        (8, 3, "font_montserrat_24"),
+        (3, 2, "font_montserrat_24"),
+        (3, 2, "font_montserrat_22"),
+        (3, 2, "font_montserrat_20"),
+        (3, 2, "font_montserrat_18"),
+    )
+
     def _build_warnings(self, card, cfg):
         card.add_title(cfg.get("title") or STRINGS["mm.warn.default_title"], font=lv.font_montserrat_24, color=COLORS["accent"])
-        # Einzelne Meldung statt Liste - bei mehreren Warnungen wird im
-        # Wechsel durchrotiert (gleiches Prinzip wie bei News, siehe
-        # _repaint_news), statt mehrere Zeilen gleichzeitig zu zeigen.
-        # Farbe wird dynamisch gesetzt (siehe _paint_warning_text unten) -
-        # Ampel-Prinzip: grün ohne Meldungen, amber bei mittlerer,
-        # rot bei höchster Warnstufe. Start-Farbe grün, bis der erste
-        # Abruf durch ist.
-        text = card.add_label("", font=lv.font_montserrat_24, color=COLORS["up"])
-        self._parts[cfg["id"]] = {"kind": "warnings", "text": text, "items": [], "idx": 0, "cfg": cfg}
+        frame_w = max(card.w - 2 * card.padding, 20)
+
+        # Nur Stufen mit tatsächlich vorhandener Schrift behalten.
+        layouts = []
+        for pad_h, border, font_name in self.WARN_LAYOUTS:
+            font = getattr(lv, font_name, None)
+            if font is not None:
+                layouts.append((pad_h, border, font, _font_line_height(font, 27)))
+
+        # Rahmen-Container: Breite fest (volle Kachelbreite), Höhe folgt
+        # dem Inhalt - 1 Zeile => flacher Rahmen, 2 Zeilen => Rahmen
+        # wächst mit und umschließt beide Zeilen.
+        frame = lv.obj(card.content_parent())
+        frame.set_width(frame_w)
+        frame.set_height(_size_content())
+        frame.set_style_pad_top(self.WARN_PAD_V, 0)
+        frame.set_style_pad_bottom(self.WARN_PAD_V, 0)
+        frame.set_style_radius(10, 0)
+        frame.set_style_border_width(0, 0)
+        frame.set_style_bg_opa(0, 0)
+        frame.remove_flag(lv.obj.FLAG.SCROLLABLE)
+        frame.remove_flag(lv.obj.FLAG.CLICKABLE)
+
+        text = lv.label(frame)
+        _set_label_wrap(text)
+        # Textausrichtung wie bei den anderen Kacheln: linke Spalte
+        # linksbündig, Mitte zentriert, rechte Spalte rechtsbündig (card.align
+        # kommt aus GridLayout.h_align()). Das Label hat im Rahmen eine feste
+        # Breite, die Ausrichtung gilt daher für jede umbrochene Zeile.
+        _apply_text_align(text, getattr(card, "align", None))
+        text.set_height(_size_content())
+        text.set_style_text_color(_hex(COLORS["up"]), 0)
+        text.set_text("")
+
+        # Verfügbare Höhe unter dem Titel - begrenzt, wie weit der Rahmen
+        # bei langen Meldungen nach unten wachsen darf.
+        body_h = max(card.h - HEADER_HEIGHT - HEADER_GAP - 2 * card.padding, 30)
+        parts = {"kind": "warnings", "text": text, "frame": frame, "frame_w": frame_w, "body_h": body_h,
+                 "layouts": layouts, "items": [], "idx": 0, "cfg": cfg}
+        self._parts[cfg["id"]] = parts
+        self._apply_warning_layout(parts, layouts[0], framed=False)
         self._start_rotation_timer(cfg["id"], cfg.get("rotation_s", 8),
                                     lambda: self._repaint_warning(cfg["id"]))
+
+    def _apply_warning_layout(self, parts, layout, framed):
+        """Eine Layout-Stufe (siehe WARN_LAYOUTS) anwenden. Die Textbreite
+        hängt von Abstand+Rand ab; ohne Rahmen (keine Warnung/Fehler) wird
+        der Rand nur unsichtbar, die Breite bleibt gleich wie gerahmt."""
+        pad_h, border, font, line_h = layout
+        frame, text = parts["frame"], parts["text"]
+        frame.set_style_pad_left(pad_h, 0)
+        frame.set_style_pad_right(pad_h, 0)
+        frame.set_style_border_width(border if framed else 0, 0)
+        text.set_width(max(parts["frame_w"] - 2 * (pad_h + border), 10))
+        text.set_style_text_font(font, 0)
+        # Begrenzung vorerst aufheben, damit gemessen werden kann.
+        text.set_style_max_height(10000, 0)
+        parts["layout"] = layout
+
+    def _warning_max_lines(self, parts, layout):
+        """Wie viele Zeilen passen mit dieser Layout-Stufe höchstens in die
+        Kachel (Kachelhöhe minus Titel, Rahmen und Innenabstand)?"""
+        pad_h, border, font, line_h = layout
+        free_h = parts["body_h"] - 2 * (self.WARN_PAD_V + border) - 4
+        return max(1, free_h // max(line_h, 1))
+
+    def _measure_warning_lines(self, parts, layout, message, framed):
+        """Layout anwenden, Text setzen und die Zeilenzahl messen. Gibt
+        None zurück, wenn Messen auf dieser Firmware nicht geht."""
+        text = parts["text"]
+        self._apply_warning_layout(parts, layout, framed)
+        text.set_text(message)
+        try:
+            text.update_layout()
+            height = text.get_height()
+        except Exception as e:
+            print("Warnungen: Textmessung fehlgeschlagen:", e)
+            return None
+        line_h = max(layout[3], 1)
+        return max(1, (height + line_h // 2) // line_h)
+
+    def _fit_warning_text(self, parts, message, framed):
+        """Text setzen und passende Layout-Stufe wählen (Nutzerwunsch:
+        Rahmen wächst dynamisch mit der Meldung):
+          1. Passt die Meldung in WARN_MAX_LINES (2) Zeilen, gewinnt die
+             erste Stufe aus WARN_LAYOUTS, die das schafft (wie bisher).
+          2. Sonst darf die Meldung - und damit der Rahmen - auf 3 oder
+             mehr Zeilen wachsen, so viele wie in die Kachel passen. Dabei
+             wird die größte Schrift genommen, mit der der komplette Text
+             noch in die Kachel passt.
+          3. Passt selbst das nicht, kleinste Stufe und nach der letzten
+             Zeile, die in die Kachel passt, abschneiden."""
+        text = parts["text"]
+        layouts = parts["layouts"]
+        measured = []
+        chosen = None
+        for layout in layouts:
+            lines = self._measure_warning_lines(parts, layout, message, framed)
+            if lines is None:
+                # Messen nicht möglich -> schmalen Rahmen nehmen und bis
+                # zur Kachelhöhe anzeigen.
+                chosen = layouts[1] if len(layouts) > 1 else layouts[0]
+                break
+            measured.append((layout, lines))
+            if lines <= self.WARN_MAX_LINES:
+                chosen = layout
+                break
+        if chosen is None:
+            for layout, lines in measured:
+                if lines <= self._warning_max_lines(parts, layout):
+                    chosen = layout
+                    break
+        if chosen is None:
+            chosen = layouts[-1]
+        if parts.get("layout") is not chosen:
+            self._apply_warning_layout(parts, chosen, framed)
+            text.set_text(message)
+        # Höchstens so viele Zeilen, wie in die Kachel passen - der Rahmen
+        # (Höhe = Inhalt) wächst dadurch mit und umschließt alle Zeilen.
+        line_h = chosen[3]
+        text.set_style_max_height(line_h * self._warning_max_lines(parts, chosen) + 4, 0)
 
     def _fetch_warnings(self, parts, data=None):
         # Direkter Abruf von warnung.bund.de statt Magic-Mirror-Server-
@@ -955,31 +1554,64 @@ class WidgetCatalogScreen:
             data = widget_sources.fetch_warnings(parts["cfg"])
         if not data or not data.get("ok"):
             parts["items"] = []
-            parts["text"].set_text((data or {}).get("msg") or STRINGS["mm.warn.unavailable"])
+            self._set_warning_frame(parts, None)
+            parts["text"].set_style_text_color(_hex(COLORS["fg_faint"]), 0)
+            self._fit_warning_text(parts, (data or {}).get("msg") or STRINGS["mm.warn.unavailable"], False)
             return
         warnings = data.get("warnings", [])
         parts["items"] = warnings
         parts["idx"] = 0
         if not warnings:
+            self._set_warning_frame(parts, None)
             parts["text"].set_style_text_color(_hex(COLORS["up"]), 0)
-            parts["text"].set_text(STRINGS["mm.warn.none"])
+            self._fit_warning_text(parts, STRINGS["mm.warn.none"], False)
         else:
-            self._paint_warning_text(parts["text"], warnings[0])
+            self._paint_warning(parts, warnings[0])
 
     def _repaint_warning(self, widget_id):
-        parts = self._parts[widget_id]
+        parts = self._parts.get(widget_id)
+        if not parts:
+            return
         items = parts["items"]
         if not items:
             return
         parts["idx"] = (parts["idx"] + 1) % len(items)
-        self._paint_warning_text(parts["text"], items[parts["idx"]])
+        self._paint_warning(parts, items[parts["idx"]])
+
+    @staticmethod
+    def _warning_color(warning):
+        # Ampel-Prinzip wie bei der Luftqualität: amber/rot - "severity"
+        # kommt schon fertig klassifiziert von widget_sources.py::
+        # fetch_warnings() ("critical"/"moderate").
+        severity_color = {"critical": COLORS["red"], "moderate": COLORS["amber"]}
+        return severity_color.get(warning.get("severity"), COLORS["up"])
+
+    def _set_warning_frame(self, parts, color_hex):
+        """Rahmen in Ereignisfarbe (color_hex) setzen oder ausblenden (None).
+        Leicht eingefärbter Hintergrund (ca. 12%) wie im Magic Mirror."""
+        frame = parts.get("frame")
+        if frame is None:
+            return
+        if color_hex is None:
+            frame.set_style_border_width(0, 0)
+            frame.set_style_bg_opa(0, 0)
+        else:
+            # Randstärke setzt _fit_warning_text() je nach Layout-Stufe.
+            frame.set_style_border_color(_hex(color_hex), 0)
+            frame.set_style_border_opa(255, 0)
+            frame.set_style_bg_color(_hex(color_hex), 0)
+            frame.set_style_bg_opa(30, 0)
+
+    def _paint_warning(self, parts, warning):
+        color = self._warning_color(warning)
+        self._set_warning_frame(parts, color)
+        parts["text"].set_style_text_color(_hex(color), 0)
+        self._fit_warning_text(parts, warning.get("title", ""), True)
 
     def _paint_warning_text(self, label, warning):
-        # Ampel-Prinzip wie bei der Luftqualität: grün/amber/rot statt
-        # immer rot - "severity" kommt schon fertig klassifiziert von
-        # widget_sources.py::fetch_warnings() mit ("critical"/"moderate").
-        severity_color = {"critical": COLORS["red"], "moderate": COLORS["amber"]}
-        label.set_style_text_color(_hex(severity_color.get(warning.get("severity"), COLORS["up"])), 0)
+        # Alte Signatur (nur Label) - bleibt für evtl. Aufrufer in
+        # dashboard.py erhalten, setzt aber nur die Textfarbe.
+        label.set_style_text_color(_hex(self._warning_color(warning)), 0)
         label.set_text(warning.get("title", ""))
 
     # ---- Luftqualität (Magic-Mirror-Variante, unabhängig vom eigenen BME688-Widget) ----
@@ -1271,8 +1903,8 @@ class WidgetCatalogScreen:
         # jede Zeile ihren EIGENEN, zum Aufbauzeitpunkt festen Index
         # bekommt (das übliche "späte Bindung in Schleifen"-Problem, siehe
         # gleiches Muster bei den Atom-Schalter-Handlern). Absicherung
-        # läuft über @lvgl_safe_callback (Optimierungs-Backlog Punkt 2,
-        # siehe HANDOFF.md) statt über ein eigenes try/except.
+        # läuft über @lvgl_safe_callback (Optimierungs-Backlog Punkt 2)
+        # statt über ein eigenes try/except.
         @lvgl_safe_callback(label="Notiz-Umschaltung %s[%d]" % (widget_id, row_index_in_page))
         def _handler(e):
             self._toggle_todo_item(widget_id, row_index_in_page)
@@ -1289,14 +1921,42 @@ class WidgetCatalogScreen:
         items[abs_index]["done"] = not items[abs_index].get("done")
         self._paint_todo_page(widget_id)
 
-        # Sofort dauerhaft speichern - frisch von der Platte laden, NICHT
-        # ein evtl. veraltetes cfg-Objekt weiterverwenden (gleiches Prinzip
-        # wie bei den Speichern-Endpunkten in web_server.py), damit ein
-        # gleichzeitig im Web-UI geöffnetes /notes nach einem Neuladen den
-        # aktuellen Stand sieht statt etwas zu überschreiben.
+        # AUDIT-FIX (Nutzer-Meldung: der Haken erscheint immer erst mit
+        # spürbarer Verzögerung) - config.save() schreibt BLOCKIEREND auf
+        # den Flash-Speicher und lief bisher direkt hier, im selben
+        # Hauptthread-Callback wie der obige _paint_todo_page()-Aufruf.
+        # Da genau dieser Hauptthread auch für das LVGL-Rendering
+        # zuständig ist, wurde das fertig gezeichnete Bild erst NACH dem
+        # Flash-Zugriff tatsächlich an den Bildschirm geschickt - der
+        # Haken "hing" dadurch sichtbar nach. Gleiches Prinzip wie bei den
+        # Licht-/Steckdosen-Schaltern und dem WLED-Widget (siehe
+        # dashboard.py::_make_atom_toggle_handler()/_ha_send_desired(),
+        # widget_catalog.py::_wled_send_desired()): das eigentliche
+        # Speichern läuft jetzt im Hintergrund-Thread (fetch_worker.
+        # bg_submit(), KEIN LVGL-Zugriff dort) - der sichtbare Haken kommt
+        # dadurch ohne Verzögerung direkt vom obigen _paint_todo_page().
+        fetch_worker.bg_submit("todo_save:%s" % widget_id,
+                                lambda: self._save_todo_items(widget_id))
+
+    def _save_todo_items(self, widget_id):
+        """Läuft im Hintergrund-Thread (KEIN LVGL-Zugriff!) - siehe
+        _toggle_todo_item() oben. Liest self._parts[widget_id]["items"]
+        ERST HIER ab (kein Snapshot vom Antipp-Zeitpunkt) - bei mehreren
+        schnellen Antipp-Vorgängen hintereinander wird so immer der
+        zuletzt gültige Stand gespeichert ("letzter Tipp gewinnt", gleiches
+        Prinzip wie bei _wled_send_desired()/_ha_send_desired())."""
+        parts = self._parts.get(widget_id)
+        if parts is None:
+            return
+        items = parts["items"]
+        # Frisch von der Platte laden, NICHT ein evtl. veraltetes
+        # cfg-Objekt weiterverwenden (gleiches Prinzip wie bei den
+        # Speichern-Endpunkten in web_server.py), damit ein gleichzeitig
+        # im Web-UI geöffnetes /notes nach einem Neuladen den aktuellen
+        # Stand sieht statt etwas zu überschreiben.
         try:
             fresh_cfg = config.load()
-            # Bugfix (Multi-Dashboard-Feature, siehe HANDOFF.md): hier
+            # Bugfix (Multi-Dashboard-Feature): hier
             # stand noch fresh_cfg["screens"]["dashboard"]["widgets"] - die
             # alte Einzel-Struktur, die es seit "screens.dashboards"
             # (Liste aus 2 Profilen) nicht mehr gibt. todo_widget war
@@ -1307,7 +1967,7 @@ class WidgetCatalogScreen:
             # irgendwo eine sichtbare Fehlermeldung aufgetaucht wäre.
             # Das Widget gehört zwangsläufig zum gerade AKTIVEN Profil
             # (nur dessen DashboardScreen ist überhaupt gebaut/sichtbar,
-            # wenn diese Methode durch einen Antipp-Callback läuft).
+            # wenn diese Methode durch einen Antipp-Callback ausgelöst wurde).
             profiles = fresh_cfg.get("screens", {}).get("dashboards", [])
             active_id = fresh_cfg.get("screens", {}).get("active_dashboard_id")
             active_profile = next((p for p in profiles if p.get("id") == active_id),
@@ -1395,6 +2055,569 @@ class WidgetCatalogScreen:
                     STRINGS["mm.env.quake_alert"] if triggered else STRINGS["mm.env.quake_calm"]))
                 parts["quake"].set_style_text_color(_hex(COLORS["red"] if triggered else COLORS["up"]), 0)
 
+    # ---- WLED-Lichtsteuerung (Nutzerwunsch: ein Widget, Farbrad +
+    # Helligkeit + Ein/Aus, steuert ALLE konfigurierten WLED-Geräte
+    # synchron, siehe config.py DEFAULTS["wled_lights"]) ----
+    def _build_wled_light(self, card, cfg):
+        card.add_title(cfg.get("title") or STRINGS["mm.wled.default_title"],
+                        font=lv.font_montserrat_24, color=COLORS["accent"])
+        widget_id = cfg["id"]
+        if not _HAS_LVGL:
+            return
+        r_slider = g_slider = b_slider = slider = switch = status_label = None
+        try:
+            body_w = max(card.w - 2 * card.padding, 10)
+            body_h = max(card.h - HEADER_HEIGHT - HEADER_GAP - 2 * card.padding, 10)
+
+            row = lv.obj(card.content_parent())
+            row.set_size(body_w, body_h)
+            row.set_style_bg_opa(0, 0)
+            row.set_style_border_width(0, 0)
+            row.set_style_pad_all(0, 0)
+            row.remove_flag(lv.obj.FLAG.SCROLLABLE)
+            row.set_flex_flow(lv.FLEX_FLOW.ROW)
+            row.set_flex_align(lv.FLEX_ALIGN.SPACE_EVENLY, lv.FLEX_ALIGN.CENTER, lv.FLEX_ALIGN.CENTER)
+
+            # AUDIT-FIX (Nutzer-Meldung + Boot-Log: "'module' object has no
+            # attribute 'colorwheel'"): "lv.colorwheel" existiert auf
+            # diesem lvgl-Binding NICHT (vermutlich ein schlankerer Build
+            # ohne dieses "Extra"-Widget, ähnliche Einschränkung wie beim
+            # bereits bekannten lv.chart ohne set_axis_tick()) - der
+            # gesamte Widget-Aufbau brach deshalb bei JEDEM Boot mit einer
+            # Exception ab und zeigte nur die statische "nicht erreichbar"-
+            # Ersatzkachel, unabhängig vom tatsächlichen WLAN-/Geräte-
+            # Zustand. Ersatz: drei einfache R/G/B-Schieberegler
+            # (lv.slider - an anderer Stelle im Projekt bereits
+            # nachweislich funktionsfähig, siehe burger_menu.py-
+            # Helligkeitsregler) statt eines LVGL-"Extra"-Widgets, dessen
+            # Verfügbarkeit auf dieser Firmware nicht gegeben ist.
+            colors_w = max(int(body_w * 0.5), 90)
+            colors = lv.obj(row)
+            colors.set_size(colors_w, body_h)
+            colors.set_style_bg_opa(0, 0)
+            colors.set_style_border_width(0, 0)
+            colors.set_style_pad_all(0, 0)
+            colors.remove_flag(lv.obj.FLAG.SCROLLABLE)
+            colors.set_flex_flow(lv.FLEX_FLOW.COLUMN)
+            colors.set_flex_align(lv.FLEX_ALIGN.SPACE_EVENLY, lv.FLEX_ALIGN.CENTER, lv.FLEX_ALIGN.CENTER)
+
+            def _make_color_slider(parent, accent_hex):
+                s = lv.slider(parent)
+                s.set_width(max(colors_w - 16, 40))
+                s.set_range(0, 255)
+                s.set_value(255, lv_const.ANIM_OFF)
+                # ANNAHME (nicht auf echter Hardware verifiziert): PART.
+                # INDICATOR/PART.KNOB sind Standard-LVGL-Enums (kein
+                # "Extra"-Feature wie colorwheel) - falls die Regler
+                # trotzdem farblos bleiben, bitte melden, ist aber rein
+                # kosmetisch (Funktion/Steuerung bleibt unabhängig davon
+                # intakt, siehe try/except).
+                try:
+                    s.set_style_bg_color(_hex(accent_hex), lv.PART.INDICATOR)
+                    s.set_style_bg_color(_hex(accent_hex), lv.PART.KNOB)
+                except Exception:
+                    pass
+                return s
+
+            r_slider = _make_color_slider(colors, "#e05a4e")
+            g_slider = _make_color_slider(colors, "#4caf6a")
+            b_slider = _make_color_slider(colors, "#4a7fd6")
+
+            side_w = max(body_w - colors_w - 24, 60)
+            side = lv.obj(row)
+            side.set_size(side_w, body_h)
+            side.set_style_bg_opa(0, 0)
+            side.set_style_border_width(0, 0)
+            side.set_style_pad_all(0, 0)
+            side.remove_flag(lv.obj.FLAG.SCROLLABLE)
+            side.set_flex_flow(lv.FLEX_FLOW.COLUMN)
+            side.set_flex_align(lv.FLEX_ALIGN.SPACE_EVENLY, lv.FLEX_ALIGN.CENTER, lv.FLEX_ALIGN.CENTER)
+
+            # Nutzerwunsch: Schalter-Optik/Treffbereich wie bei den Atom-/
+            # Home-Assistant-Schaltern (siehe dashboard.py::_style_switch()/
+            # _build_relay_pair() - grauer AUS-, grüner AN-Zustand, plus
+            # vergrößerter Treffbereich per set_ext_click_area). Dieselben
+            # beiden set_style_bg_color()-Aufrufe hier direkt inline, da
+            # widget_catalog.py (Basisklasse) nicht von dashboard.py
+            # importiert - _style_switch() dort ist umgekehrt für ALLE
+            # Schalter-Widgets gedacht und kann diese Basisklasse nicht
+            # zusätzlich importieren, ohne einen Zirkelbezug zu riskieren.
+            switch = lv.switch(side)
+            switch.set_size(80, 40)
+            switch.set_style_bg_color(_hex(COLORS["fg_dim"]), lv.PART.MAIN)
+            switch.set_style_bg_color(_hex(COLORS["up"]), lv.PART.INDICATOR | lv.STATE.CHECKED)
+            switch.set_ext_click_area(20)
+
+            slider = lv.slider(side)
+            slider.set_width(max(side_w - 16, 40))
+            slider.set_range(0, 255)
+            slider.set_value(128, lv_const.ANIM_OFF)
+
+            # Nutzerwunsch: die Status-Beschriftung unter dem Helligkeits-
+            # regler weg - der Schalter zeigt AN/AUS jetzt schon selbst
+            # farblich an (wie bei den Atom-/HA-Schaltern). Label bleibt wie
+            # bei _build_ha_switch()/_build_relay_pair() bewusst bestehen
+            # (nur unsichtbar), damit _fetch_wled_light() beim Anwenden von
+            # Fehlermeldungen/Zustand nicht extra abgesichert werden muss.
+            status_label = lv.label(side)
+            status_label.set_text("--")
+            status_label.set_style_text_font(lv.font_montserrat_24, 0)
+            status_label.set_style_text_color(_hex(COLORS["fg_faint"]), 0)
+            status_label.add_flag(lv.obj.FLAG.HIDDEN)
+        except Exception as e:
+            print("_build_wled_light: Aufbau fehlgeschlagen (%s):" % widget_id, e)
+            card.add_label(STRINGS["mm.wled.unavailable"], font=lv.font_montserrat_24, color=COLORS["fg_faint"])
+            r_slider = g_slider = b_slider = slider = switch = status_label = None
+
+        self._parts[widget_id] = {
+            "kind": "wled_light", "r_slider": r_slider, "g_slider": g_slider,
+            "b_slider": b_slider, "slider": slider, "switch": switch,
+            "status": status_label, "cfg": cfg,
+        }
+
+        # Events NUR hier im Hauptthread verdrahtet - die Handler selbst
+        # lesen die LVGL-Objekte ebenfalls nur hier (siehe
+        # _make_wled_handler()), der eigentliche Netzwerk-Versand läuft
+        # danach im Hintergrund-Thread über fetch_worker.bg_submit(),
+        # ohne dass dieser je ein LVGL-Objekt anfasst.
+        for s in (r_slider, g_slider, b_slider, slider):
+            if s is not None:
+                s.add_event_cb(self._make_wled_handler(widget_id), lv.EVENT.RELEASED, None)
+        if switch is not None:
+            switch.add_event_cb(self._make_wled_handler(widget_id), lv.EVENT.VALUE_CHANGED, None)
+
+    def _make_wled_handler(self, widget_id):
+        """Geschlossen über widget_id - gleiches "letzter Tipp gewinnt"-
+        Prinzip wie dashboard.py::_make_ha_toggle_handler(): Werte werden
+        HIER im Hauptthread aus den LVGL-Objekten gelesen (das darf NUR
+        hier passieren, NIE im Hintergrund-Thread) und als reines Zahlen-
+        Dict an self._wled_desired übergeben; der Hintergrund-Thread
+        (_wled_send_desired()) schickt danach nur noch diese Zahlen los,
+        ohne selbst je ein LVGL-Objekt zu berühren. Absicherung gegen eine
+        Exception im Callback über @lvgl_safe_callback (siehe
+        lvgl_safety.py-Docstring)."""
+        @lvgl_safe_callback(label="WLED-Widget %s" % widget_id)
+        def _handler(e):
+            parts = self._parts.get(widget_id)
+            if parts is None:
+                return
+            cmd = {}
+            r_slider = parts.get("r_slider")
+            g_slider = parts.get("g_slider")
+            b_slider = parts.get("b_slider")
+            if r_slider is not None and g_slider is not None and b_slider is not None:
+                cmd["rgb"] = (r_slider.get_value(), g_slider.get_value(), b_slider.get_value())
+            slider = parts.get("slider")
+            if slider is not None:
+                cmd["bri"] = slider.get_value()
+            switch = parts.get("switch")
+            if switch is not None:
+                cmd["on"] = switch.has_state(lv.STATE.CHECKED)
+            self._wled_desired[widget_id] = cmd
+            fetch_worker.bg_submit("wled_cmd:%s" % widget_id,
+                                    lambda: self._wled_send_desired(widget_id))
+        return _handler
+
+    def _wled_send_desired(self, widget_id):
+        """Läuft im Hintergrund-Thread (KEIN LVGL-Zugriff!) - schickt den
+        ZULETZT gewünschten Zustand an ALLE konfigurierten WLED-Geräte
+        (siehe widget_sources.py::set_wled_state()). Der tatsächliche
+        Erfolg/Status spiegelt sich erst beim nächsten regulären
+        _fetch_wled_light()-Zyklus (FETCH_INTERVAL_S["wled_light"], siehe
+        oben) im Widget wider, NICHT direkt hier - diese Funktion darf ja
+        kein LVGL anfassen."""
+        cmd = self._wled_desired.pop(widget_id, None)
+        if cmd is None:
+            return
+        widget_sources.set_wled_state(self.wled_devices, **cmd)
+
+    def _fetch_wled_light(self, parts, data=None):
+        if data is None:
+            data = widget_sources.fetch_wled_state(self.wled_devices)
+        status = parts.get("status")
+        if not data or not data.get("ok"):
+            if status is not None:
+                status.set_text((data or {}).get("msg") or STRINGS["mm.wled.unavailable"])
+            return
+        if status is not None:
+            status.set_text(STRINGS["mm.wled.on"] if data.get("on") else STRINGS["mm.wled.off"])
+        r_slider = parts.get("r_slider")
+        if r_slider is not None and data.get("r") is not None:
+            r_slider.set_value(data.get("r"), lv_const.ANIM_OFF)
+        g_slider = parts.get("g_slider")
+        if g_slider is not None and data.get("g") is not None:
+            g_slider.set_value(data.get("g"), lv_const.ANIM_OFF)
+        b_slider = parts.get("b_slider")
+        if b_slider is not None and data.get("b") is not None:
+            b_slider.set_value(data.get("b"), lv_const.ANIM_OFF)
+        slider = parts.get("slider")
+        if slider is not None and data.get("bri") is not None:
+            slider.set_value(data.get("bri"), lv_const.ANIM_OFF)
+        switch = parts.get("switch")
+        if switch is not None:
+            if data.get("on"):
+                switch.add_state(lv.STATE.CHECKED)
+            else:
+                switch.clear_state(lv.STATE.CHECKED)
+
+    # ---- Diagramm-Widgets (Balken-/Liniendiagramm) ----
+    def _build_bar_chart(self, card, cfg):
+        self._build_chart_widget(card, cfg, "bar_chart")
+
+    def _build_line_chart(self, card, cfg):
+        self._build_chart_widget(card, cfg, "line_chart")
+
+    def _chart_default_title(self, cfg):
+        metric_key = cfg.get("metric")
+        metric_label = STRINGS.get("mm.chart.metric." + str(metric_key), metric_key or "")
+        source = cfg.get("sensor", "internal")
+        source_label = STRINGS.get("mm.chart.source." + source, source)
+        return "%s - %s" % (metric_label, source_label)
+
+    # ---- Differenzdruck-Widget (Nutzerwunsch: Luftdruck Extern 1 vs.
+    # Extern 2 gegenüberstellen) - fester Aufbau (immer Liniendiagramm,
+    # immer beide externen Quellen, feste Messgröße pressure_hpa), daher
+    # kein Sensor-/Messgrößen-Auswahlfeld im Web-UI nötig (siehe
+    # web_server.py) und ein eigener, fester Titel statt
+    # _chart_default_title(). Nutzt denselben Builder wie bar_chart/
+    # line_chart (_build_chart_widget mit kind="pressure_diff") - der
+    # baut mangels "bar_chart"-Kind automatisch ein Liniendiagramm und
+    # reicht Repaint an _repaint_pressure_diff() statt _repaint_chart()
+    # weiter (siehe dortige Fallunterscheidung).
+    def _build_pressure_diff(self, card, cfg):
+        self._build_chart_widget(card, cfg, "pressure_diff")
+
+    def _pressure_diff_default_title(self):
+        return STRINGS.get("mm.chart.pressure_diff.default_title",
+                            "Differenzdruck (Extern 1 - Extern 2)")
+
+    def _build_chart_widget(self, card, cfg, kind):
+        if kind == "pressure_diff":
+            title = cfg.get("title") or self._pressure_diff_default_title()
+        else:
+            title = cfg.get("title") or self._chart_default_title(cfg)
+        card.add_title(title, font=lv.font_montserrat_24, color=COLORS["accent"])
+        widget_id = cfg["id"]
+        if not _HAS_LVGL:
+            return
+        col_span = cfg.get("_col_span", 1)
+        points_table = BAR_CHART_POINTS_BY_SPAN if kind == "bar_chart" else CHART_POINTS_BY_SPAN
+        point_count = points_table.get(col_span, points_table[1])
+
+        # AUDIT-FIX (fehlende Achsenbeschriftung) - lv.chart hat auf dieser
+        # Firmware kein natives set_axis_tick() (siehe identischer
+        # Kommentar/Workaround in sensor_history_screen.py::_build_chart()),
+        # deshalb von Hand als zwei einzeilige Zusammenfassungs-Labels -
+        # EINE Zeile OBERHALB des Charts mit dem Werte-Bereich (Y, z.B.
+        # Temperatur/Feuchtigkeit), EINE Zeile UNTERHALB mit dem
+        # Zeit-Bereich (X) - Chart bleibt dazwischen in voller Breite,
+        # keine seitliche Achsen-Spalte (Nutzerwunsch: volle Chart-Breite
+        # erhalten). Beide Labels werden in _repaint_chart() befüllt.
+        chart = None
+        series = None
+        x_label = y_label = None
+        try:
+            body_w = max(card.w - 2 * card.padding, 10)
+            # Zwei Zeilen für die Achsen-Labels (oben + unten) abziehen
+            # (grob an HEADER_HEIGHT orientiert - diese Firmware bietet
+            # keine Methode, die tatsächliche gerenderte Label-Höhe vorher
+            # zu erfragen).
+            labels_h = 2 * HEADER_HEIGHT
+            chart_h = max(card.h - HEADER_HEIGHT - HEADER_GAP - 2 * card.padding - labels_h, 10)
+
+            y_label = card.add_label("--", font=lv.font_montserrat_24, color=COLORS["fg_faint"])
+            # AUDIT-FIX (Nutzerwunsch: aktueller Wert farblich abgehoben) -
+            # LVGL-Recolor-Markup ("#RRGGBB Text#") einschalten, damit
+            # _repaint_chart() nur den aktuellen Wert in der Akzentfarbe
+            # einfärben kann, der Rest (Min-Max-Bereich) bleibt in der
+            # normalen Label-Farbe (fg_faint).
+            y_label.set_recolor(True)
+
+            chart = lv.chart(card.content_parent())
+            chart.set_size(body_w, chart_h)
+            chart.set_style_bg_color(_hex(COLORS["bg"]), 0)
+            chart.set_style_border_color(_hex(COLORS["fg_faint"]), 0)
+            chart.set_type(lv.chart.TYPE.BAR if kind == "bar_chart" else lv.chart.TYPE.LINE)
+            chart.set_div_line_count(3, 3)
+            chart.set_style_line_color(_hex(COLORS["fg_faint"]), lv.PART.MAIN)
+            chart.set_style_line_width(1, lv.PART.MAIN)
+            if kind == "line_chart":
+                chart.set_style_line_width(3, lv.PART.ITEMS)
+                chart.set_style_size(0, 0, lv.PART.INDICATOR)
+            chart.set_point_count(point_count)
+            series = chart.add_series(_hex(CHART_LINE_COLOR), lv.chart.AXIS.PRIMARY_Y)
+
+            x_label = card.add_label("--:-- - --:--", font=lv.font_montserrat_24, color=COLORS["fg_faint"])
+        except Exception as e:
+            # Erster lv.chart-Einsatz auf einer Kachel dieser Größe -
+            # defensiv absichern (gleiches Prinzip wie screens/
+            # sensor_history_screen.py::_safe_call() - dort ausführlicher
+            # begründet, hier kompakter, da nur EIN einzelner Chart-Aufbau
+            # betroffen ist statt vieler Einzelaufrufe).
+            print("_build_chart_widget: lv.chart-Aufbau fehlgeschlagen (%s):" % widget_id, e)
+            card.add_label(STRINGS["mm.chart.unavailable"], font=lv.font_montserrat_24, color=COLORS["fg_faint"])
+            chart = None
+            series = None
+            x_label = y_label = None
+
+        self._parts[widget_id] = {
+            "kind": kind, "chart": chart, "series": series,
+            "point_count": point_count, "point_count_applied": point_count, "cfg": cfg,
+            "x_label": x_label, "y_label": y_label,
+        }
+        if chart is not None:
+            # Differenzdruck braucht eigene Repaint-Logik (zwei Quellen
+            # subtrahieren statt eine Quelle anzuzeigen, siehe
+            # _repaint_pressure_diff()) - alle anderen Diagramm-Kinds
+            # bleiben bei _repaint_chart().
+            repaint_fn = (self._repaint_pressure_diff if kind == "pressure_diff"
+                          else self._repaint_chart)
+            repaint_fn(widget_id)
+            # Leichte Streuung der Wiederholrate je Diagramm-Kachel
+            # (Haupt-Schleifen-Review) - ohne das würden
+            # bei mehreren Diagramm-Widgets auf einem Dashboard alle
+            # Timer im selben (oder direkt benachbarten) LVGL-Tick
+            # feuern, da sie alle beim Bildschirmaufbau mit derselben
+            # Periode gestartet werden: die RAM-Scan/Bucket-Arbeit jedes
+            # einzelnen Charts (siehe _repaint_chart()) würde sich dann
+            # kurz aufsummieren statt sich über die Zeit zu verteilen.
+            self._chart_stagger_count = getattr(self, "_chart_stagger_count", 0) + 1
+            period_s = CHART_REFRESH_S + (self._chart_stagger_count % 5) * 2
+            self._start_rotation_timer(widget_id, period_s,
+                                        lambda: repaint_fn(widget_id))
+
+    def _chart_history_rows(self, cfg):
+        """Liefert (ts, values-dict)-Zeilen aus dem passenden In-RAM-
+        Ringpuffer für den gewählten Zeitraum - dasselbe Prinzip wie
+        main.py::_ram_history_rows() (für die Web-UI-Grafiken), hier aber
+        direkt auf den Objekten statt über einen HTTP-Umweg, da dieser
+        Code bereits im selben Prozess läuft. "internal" nutzt zusätzlich
+        history_long als Rückfalloption für Zeiträume, die über die feine
+        Auflösung von self.history hinausgehen (identische Logik wie
+        main.py, siehe dortigen Kommentar)."""
+        source = cfg.get("sensor", "internal")
+        seconds = min(cfg.get("range_s") or CHART_RANGES_S["1h"], CHART_RANGES_S["6h"])
+        if source == "internal":
+            buf = self.history._buf if self.history is not None else []
+            if self.history_long is not None and self.history_long._buf:
+                fine_cover_s = (buf[-1][0] - buf[0][0]) if len(buf) > 1 else 0
+                if seconds > fine_cover_s:
+                    # Nutzerwunsch/Bugfix: vorher wurde hier KOMPLETT auf den
+                    # groben 5-Minuten-Verlauf umgeschaltet - der interne
+                    # BME688 bewegte sich im Diagramm dann nur alle paar
+                    # Minuten, während Extern 1/2 alle 20s neue Punkte
+                    # zeigten. Jetzt: grober Verlauf NUR für den älteren Teil,
+                    # den der feine Puffer nicht abdeckt, der neuere Teil
+                    # kommt weiterhin aus den 20s-Messpunkten.
+                    fine_start = buf[0][0] if buf else None
+                    buf = [r for r in self.history_long._buf
+                           if fine_start is None or r[0] < fine_start] + list(buf)
+        else:
+            idx = 0 if source == "ext1" else 1
+            if idx >= len(self.external_histories):
+                return []
+            src_cfg = self.external_sources_cfg[idx] if idx < len(self.external_sources_cfg) else {}
+            if not (src_cfg.get("base_url") and src_cfg.get("enabled")):
+                return []  # Quelle nicht konfiguriert/aktiviert - siehe main.py::external_sensor_log_task()
+            buf = self.external_histories[idx]._buf
+        if not buf:
+            return []
+        cutoff = time.time() - seconds
+        return [row for row in buf if row[0] >= cutoff]
+
+    def _repaint_chart(self, widget_id):
+        parts = self._parts.get(widget_id)
+        if parts is None or parts.get("chart") is None:
+            return
+        chart = parts["chart"]
+        series = parts["series"]
+        cfg = parts["cfg"]
+        metric = cfg.get("metric", "temp_c")
+        metric_info = CHART_METRICS.get(metric, CHART_METRICS["temp_c"])
+        scale = metric_info["scale"]
+
+        rows = self._chart_history_rows(cfg)
+        if not rows:
+            # Keine Daten (Quelle nicht konfiguriert/aktiviert ODER
+            # einfach noch keine Messung im Zeitfenster, siehe
+            # _chart_history_rows()) - keine Fehlermeldung auf dieser
+            # kleinen Kachel, das Diagramm bleibt schlicht leer/auf dem
+            # letzten Stand.
+            return
+
+        # AUDIT-FIX (fehlende Achsenbeschriftung, siehe _build_chart_widget()-
+        # Kommentar) - Zeitbereich der gerade angezeigten Werte, unabhängig
+        # davon ob der eigentliche Chart-Aufbau weiter unten klappt.
+        x_label = parts.get("x_label")
+        if x_label is not None:
+            try:
+                t_start = ntp_clock.from_epoch(rows[0][0])
+                t_end = ntp_clock.from_epoch(rows[-1][0])
+                x_label.set_text("%02d:%02d - %02d:%02d" % (t_start[3], t_start[4], t_end[3], t_end[4]))
+            except Exception:
+                pass
+
+        try:
+            point_count = min(parts["point_count"], len(rows))
+            if point_count != parts.get("point_count_applied"):
+                # Gleicher Grund/Fix wie in sensor_history_screen.py::
+                # _refresh() (siehe dortigen AUDIT-FIX-Kommentar, gemeldeter
+                # Absturz "Brownout detector was triggered") -
+                # set_point_count() nicht bei jedem Repaint neu aufrufen,
+                # wenn sich der Wert seit dem letzten Mal gar nicht
+                # geändert hat.
+                chart.set_point_count(point_count)
+                parts["point_count_applied"] = point_count
+            buckets = _bucket_indices(len(rows), point_count)
+            vals = _bucketed_series(rows, buckets, metric)
+            if all(v is None for v in vals):
+                return
+            present_raw = [v for v in vals if v is not None]
+            y_label = parts.get("y_label")
+            if y_label is not None and present_raw:
+                lo_raw, hi_raw = min(present_raw), max(present_raw)
+                fmt = metric_info["fmt"]
+                unit = metric_info["unit"]
+                # AUDIT-FIX (Nutzerwunsch: aktueller Wert soll neben der
+                # Y-Beschriftung stehen) - jüngster tatsächlicher Messwert
+                # (nicht der letzte Bucket-Durchschnitt, siehe
+                # _bucketed_series()) aus den rohen Zeilen, rückwärts
+                # gesucht, falls der neueste Datenpunkt für diese Quelle
+                # zufällig gerade fehlt (Lücke).
+                current_raw = None
+                for row in reversed(rows):
+                    v = row[1].get(metric)
+                    if v is not None:
+                        current_raw = v
+                        break
+                range_text = (fmt % lo_raw) + unit + " - " + (fmt % hi_raw) + unit
+                if current_raw is not None:
+                    # Aktueller Wert farblich abgehoben, in derselben Farbe
+                    # wie die Chart-Linie selbst (CHART_LINE_COLOR, siehe
+                    # y_label.set_recolor(True) in _build_chart_widget()) -
+                    # LVGL-Recolor-Markup erwartet den Hex-Code OHNE "#"
+                    # direkt vor dem einzufärbenden Text, abgeschlossen
+                    # durch ein weiteres "#".
+                    accent_hex = CHART_LINE_COLOR.lstrip("#")
+                    current_text = (fmt % current_raw) + unit
+                    y_label.set_text("#%s %s#  (%s)" % (accent_hex, current_text, range_text))
+                else:
+                    y_label.set_text(range_text)
+            scaled = [int(round(v * scale)) if v is not None else None for v in vals]
+            present = [v for v in scaled if v is not None]
+            if present:
+                lo, hi = min(present), max(present)
+                if hi == lo:
+                    lo, hi = lo - scale, hi + scale
+                pad = max(scale, int((hi - lo) * 0.1))
+                try:
+                    chart.set_axis_range(lv.chart.AXIS.PRIMARY_Y, lo - pad, hi + pad)
+                except Exception:
+                    pass
+            last_good = None
+            for i, v in enumerate(scaled):
+                if v is None:
+                    v = last_good if last_good is not None else 0
+                else:
+                    last_good = v
+                chart.set_series_value_by_id(series, i, v)
+            if hasattr(chart, "invalidate"):
+                chart.invalidate()
+        except Exception as e:
+            print("_repaint_chart: Fehler bei Widget %r:" % widget_id, e)
+
+    def _repaint_pressure_diff(self, widget_id):
+        """Differenzdruck Extern 1 - Extern 2 MIT Nullabgleich (und ggf.
+        Umkehrung) aus /sensors -> Differenzdruck - derselbe Wert wie dort und
+        in /api/data ("dp_pa"), in Pa. Grundlage ist der aufgezeichnete
+        Rohwert (main.py::diff_history); Nullpunkt/Umkehrung werden hier beim
+        Zeichnen angewendet, ein neuer Nullabgleich gilt also sofort für den
+        ganzen angezeigten Zeitraum."""
+        parts = self._parts.get(widget_id)
+        if parts is None or parts.get("chart") is None:
+            return
+        chart = parts["chart"]
+        series = parts["series"]
+        cfg = parts["cfg"]
+        if diff_history is None:
+            return
+        seconds = min(cfg.get("range_s") or CHART_RANGES_S["1h"], CHART_RANGES_S["6h"])
+        cutoff = time.time() - seconds
+        raw_rows = [r for r in diff_history._buf if r[0] >= cutoff]
+        if not raw_rows:
+            # Noch kein Messwertpaar im Zeitfenster (Quellen aus/offline oder
+            # gerade erst gestartet) - Diagramm bleibt leer/auf dem letzten Stand.
+            return
+
+        dc = (config.load_readonly().get("sensor_hub", {}) or {}).get("diff", {}) or {}
+        try:
+            zero = float(dc.get("zero_offset_pa") or 0.0)
+        except (TypeError, ValueError):
+            zero = 0.0
+        sign = -1.0 if dc.get("invert") else 1.0
+        rows = []
+        for ts, vals in raw_rows:
+            raw = vals.get("raw_pa")
+            rows.append((ts, {"dp_pa": (sign * raw - zero) if raw is not None else None}))
+
+        x_label = parts.get("x_label")
+        if x_label is not None:
+            try:
+                t_start = ntp_clock.from_epoch(rows[0][0])
+                t_end = ntp_clock.from_epoch(rows[-1][0])
+                x_label.set_text("%02d:%02d - %02d:%02d" % (t_start[3], t_start[4], t_end[3], t_end[4]))
+            except Exception:
+                pass
+
+        try:
+            point_count = min(parts["point_count"], len(rows))
+            if point_count != parts.get("point_count_applied"):
+                # nicht bei jedem Repaint neu setzen (siehe _repaint_chart())
+                chart.set_point_count(point_count)
+                parts["point_count_applied"] = point_count
+            buckets = _bucket_indices(len(rows), point_count)
+            diffs = _bucketed_series(rows, buckets, "dp_pa")
+            if all(v is None for v in diffs):
+                return
+
+            present_raw = [v for v in diffs if v is not None]
+            y_label = parts.get("y_label")
+            if y_label is not None and present_raw:
+                lo_raw, hi_raw = min(present_raw), max(present_raw)
+                # Jüngster tatsächlicher Wert (nicht der Bucket-Durchschnitt)
+                current_raw = rows[-1][1].get("dp_pa")
+                # Vorzeichen immer mitschreiben - die Richtung ist wichtig
+                range_text = ("%+.1f Pa" % lo_raw) + " - " + ("%+.1f Pa" % hi_raw)
+                if current_raw is not None:
+                    accent_hex = CHART_LINE_COLOR.lstrip("#")
+                    y_label.set_text("#%s %+.1f Pa#  (%s)" % (accent_hex, current_raw, range_text))
+                else:
+                    y_label.set_text(range_text)
+
+            scale = _PRESSURE_DIFF_SCALE
+            scaled = [int(round(v * scale)) if v is not None else None for v in diffs]
+            present = [v for v in scaled if v is not None]
+            if present:
+                lo, hi = min(present), max(present)
+                if hi == lo:
+                    lo, hi = lo - scale, hi + scale
+                pad = max(scale, int((hi - lo) * 0.1))
+                try:
+                    chart.set_axis_range(lv.chart.AXIS.PRIMARY_Y, lo - pad, hi + pad)
+                except Exception:
+                    pass
+            last_good = None
+            for i, v in enumerate(scaled):
+                if v is None:
+                    v = last_good if last_good is not None else 0
+                else:
+                    last_good = v
+                chart.set_series_value_by_id(series, i, v)
+            if hasattr(chart, "invalidate"):
+                chart.invalidate()
+        except Exception as e:
+            print("_repaint_pressure_diff: Fehler bei Widget %r:" % widget_id, e)
+
     # ------------------------------------------------------------------
     # Gemeinsame Helfer
     # ------------------------------------------------------------------
@@ -1450,12 +2673,46 @@ class WidgetCatalogScreen:
     # ist das Dashboard gleich nach dem Boot zügig komplett befüllt.
     # ------------------------------------------------------------------
     MAX_FETCHES_PER_CYCLE = 3
+    # Sensor-Widgets zählen NICHT gegen MAX_FETCHES_PER_CYCLE - sonst
+    # könnten sie von gerade fälligen Online-Widgets (Wetter, News, ...)
+    # verdrängt werden und den 20s-Takt um einen Zyklus verpassen.
+    SENSOR_KINDS = ("climate_ext", "env_sensor_mirror", "dc_monitor", "dc_monitor_light")
+    # time.time() hat auf dem Gerät nur Sekunden-Auflösung, und der
+    # äußere Takt (main.py::dashboard_refresh_task) ist selbst 20s - ohne
+    # Toleranz würde ein 20s-Widget bei "19s vergangen" einen ganzen
+    # Zyklus überspringen (effektiv 40s).
+    FETCH_TOLERANCE_S = 2
 
     def refresh(self):
         now = time.time()
 
         # Schritt 1: fertige Hintergrund-Ergebnisse anwenden.
-        for widget_id, data in fetch_worker.collect_results().items():
+        #
+        # AUDIT-FIX (Nutzer-Meldung: nach Neustart direkt auf Dashboard 3
+        # mit Extern-Diagramm-Widgets zeigte sich 4 Minuten lang gar
+        # keine History, obwohl main.py::external_sensor_log_task() im
+        # Hintergrund parallel dieselben externen Quellen unter den IDs
+        # "ext_climate_0"/"ext_climate_1" abfragt - erst nach dem Wechsel
+        # zum Sensor-Dashboard (wo dieser Screen hier NICHT mehr aktiv
+        # ist) kamen kurz danach Daten an) - Ursache: collect_results()
+        # OHNE widget_ids-Filter holt sich (und entfernt damit!) ALLE im
+        # fetch_worker wartenden Ergebnisse, auch die von
+        # external_sensor_log_task() für "ext_climate_0"/"ext_climate_1"
+        # eingereichten - dieser Screen kennt diese IDs gar nicht (kein
+        # Eintrag in self._parts), verwirft sie also einfach (continue
+        # unten), OHNE dass external_sensor_log_task() sie je zu Gesicht
+        # bekommt. Solange irgendein Dashboard-Screen aktiv ist (refresh()
+        # läuft ja pro Zyklus vom äußeren Poll-Task, siehe main.py),
+        # wurden die externen Messwerte so systematisch vor
+        # external_histories abgefangen und verschluckt - die
+        # Balken-/Liniendiagramme (reiner RAM-Zugriff auf genau diese
+        # external_histories, siehe _chart_history_rows()) blieben daher
+        # leer. Fix: wie schon bei update_pc_status() - nur die EIGENEN
+        # IDs abholen, alles andere (fremde Hintergrund-Tasks wie
+        # external_sensor_log_task()) unangetastet im fetch_worker lassen,
+        # damit dessen eigener, gefilterter collect_results()-Aufruf die
+        # Ergebnisse noch bekommt.
+        for widget_id, data in fetch_worker.collect_results(widget_ids=list(self._parts.keys())).items():
             self._last_data[widget_id] = data  # Web-UI-Live-Spiegel, siehe __init__-Docstring
             parts = self._parts.get(widget_id)
             if parts is None:
@@ -1471,11 +2728,14 @@ class WidgetCatalogScreen:
         due = []
         for widget_id, parts in self._parts.items():
             kind = parts["kind"]
-            if kind in ("clock", "todo", "pc_status", "logo"):
+            if kind in ("clock", "todo", "pc_status", "logo", "bar_chart", "line_chart", "pressure_diff"):
                 # clock/todo/logo: ticken selbst bzw. sind rein statisch.
                 # pc_status: läuft über einen eigenen, entkoppelten 3s-Task
                 # (siehe update_pc_status() unten/main.py::pc_status_task()),
                 # nicht über diesen 20s-Grundtakt.
+                # bar_chart/line_chart/pressure_diff: reiner RAM-Zugriff
+                # (siehe CHART_REFRESH_S oben), kein Netzwerk-Fetch -
+                # eigener Rotations-Timer statt dieses fetch_worker-Zyklus.
                 continue
             if fetch_worker.in_backoff(widget_id):
                 # Kürzlich wiederholt fehlgeschlagen (siehe fetch_worker.py-
@@ -1489,7 +2749,7 @@ class WidgetCatalogScreen:
             interval = FETCH_INTERVAL_S.get(kind, 300)
             last = self._last_fetch.get(widget_id, 0)
             elapsed = now - last
-            if elapsed < interval:
+            if elapsed < interval - self.FETCH_TOLERANCE_S:
                 continue
             urgency = elapsed / interval  # >= 1.0, größer = dringender
             due.append((urgency, widget_id, kind, parts))
@@ -1498,10 +2758,25 @@ class WidgetCatalogScreen:
         # Schritt 3: abarbeiten - Netzwerk-Widgets in den Hintergrund,
         # rein lokale Widgets weiterhin synchron.
         limit = len(due) if not self._first_refresh_done else self.MAX_FETCHES_PER_CYCLE
-        for urgency, widget_id, kind, parts in due[:limit]:
+        sensor_due = [d for d in due if d[2] in self.SENSOR_KINDS]
+        other_due = [d for d in due if d[2] not in self.SENSOR_KINDS]
+        local_only = False
+        if local_only_mode is not None:
+            try:
+                local_only = bool(local_only_mode())
+            except Exception:
+                local_only = False
+        for urgency, widget_id, kind, parts in sensor_due + other_due[:limit]:
+            if local_only and kind in LOCAL_DIRECT_KINDS:
+                self._last_fetch[widget_id] = now
+                asyncio.create_task(self._fetch_local_direct(widget_id, kind, parts))
+                continue
             bg_fetcher = _BACKGROUND_FETCHERS.get(kind)
             if bg_fetcher is not None:
-                if fetch_worker.submit(widget_id, bg_fetcher, self, parts):
+                # AUDIT-FIX (siehe _SHORT_BACKOFF_KWARGS-Kommentar oben) -
+                # gilt jetzt fuer JEDEN _BACKGROUND_FETCHERS-Kind gleich,
+                # nicht mehr nur fuer wled_light als Einzelfall.
+                if fetch_worker.submit(widget_id, bg_fetcher, self, parts, **_SHORT_BACKOFF_KWARGS):
                     self._last_fetch[widget_id] = now
                 # Sonst: Hintergrund-Kapazität gerade voll - last_fetch
                 # NICHT aktualisieren, bleibt fällig fürs nächste Mal.
@@ -1511,6 +2786,34 @@ class WidgetCatalogScreen:
                 if fetch_fn:
                     fetch_fn(parts)
         self._first_refresh_done = True
+
+    async def _fetch_local_direct(self, widget_id, kind, parts):
+        """Direkter, nicht blockierender Abruf für LOCAL_DIRECT_KINDS im
+        Access-Point-Modus (siehe local_only_mode oben)."""
+        url_fn, parser = LOCAL_DIRECT_KINDS[kind]
+        try:
+            target = _split_http_url(url_fn(parts["cfg"]))
+            if target is None:
+                data = {"ok": False, "msg": "Keine http://-Adresse konfiguriert"}
+            else:
+                import sensor_hub
+                status, body = await sensor_hub.http_get(target[0], target[1], timeout_ms=6000, max_bytes=16384)
+                if status != 200:
+                    data = {"ok": False, "msg": "HTTP %s" % status}
+                else:
+                    data = parser(json.loads(body))
+        except Exception as e:
+            data = {"ok": False, "msg": "nicht erreichbar: %s" % e}
+        # Dashboard inzwischen neu aufgebaut? Dann nichts mehr anwenden.
+        if self._parts.get(widget_id) is not parts:
+            return
+        self._last_data[widget_id] = data
+        fetch_fn = getattr(self, "_fetch_" + kind, None)
+        if fetch_fn:
+            try:
+                fetch_fn(parts, data=data)
+            except Exception as e:
+                print("Fehler beim Anwenden von Direkt-Daten (%s):" % widget_id, e)
 
     def update_pc_status(self):
         """Eigener, schneller (3s) Update-Pfad für Computer-Status-Widgets,
@@ -1542,10 +2845,11 @@ class WidgetCatalogScreen:
                 except Exception as e:
                     print("Fehler beim Anwenden von PC-Status-Daten:", e)
 
-        # 2. Neuen Abruf im Hintergrund anstoßen (nicht abwarten!).
+        # 2. Neuen Abruf im Hintergrund anstoßen (nicht abwarten!). Gleicher
+        # zentraler kurzer Backoff wie für alle anderen _BACKGROUND_
+        # FETCHERS-Kinds (siehe _SHORT_BACKOFF_KWARGS-Kommentar oben) -
+        # vorher eine eigene, leicht abweichende Einzelfall-Regel
+        # (3s..15s) an dieser Stelle.
         for widget_id in pc_status_ids:
-            # Eigener, kurzer Backoff (3s..15s): der globale (30s..30min) würde
-            # die Anzeige nach kurzen Ausfällen (PC aus, WLAN-Aussetzer)
-            # bis zu 30 Minuten einfrieren lassen.
             fetch_worker.submit(widget_id, _BACKGROUND_FETCHERS["pc_status"], self,
-                                self._parts[widget_id], backoff_base_s=3, backoff_max_s=15)
+                                self._parts[widget_id], **_SHORT_BACKOFF_KWARGS)

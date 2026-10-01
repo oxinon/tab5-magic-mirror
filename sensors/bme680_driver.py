@@ -21,23 +21,36 @@
 # THE SOFTWARE.
 #
 # ---------------------------------------------------------------------------
-# Unverändert aus dem T-Display-S3-Umweltstations-Projekt übernommen
-# (dort: bme680.py). BME688 ist zum BME680 für Basismessungen (Temperatur,
-# Feuchte, Druck, Gaswiderstand ohne BSEC-Gasscan) registerkompatibel - so
-# wird das in mehreren Community-Projekten gehandhabt. TODO sobald die
-# Hardware da ist: Chip-ID-Check in Adafruit_BME680.__init__() gegenchecken
-# (_BME680_CHIPID = 0x61) - falls das eigene BME688-Modul einen anderen Wert
-# liefert, hier anpassen statt den Treiber zu verwerfen.
+# Ursprünglich aus dem T-Display-S3-Umweltstations-Projekt übernommen.
+#
+# BME688-Korrektur (Register geprüft gegen die Bosch BME68x-Sensor-API und
+# am echten Sensor verifiziert): Der BME688 ist für Temperatur/Feuchte/Druck
+# registerkompatibel zum BME680, für GAS jedoch NICHT:
+#   - run_gas:     BME688 = 0x20 (run_gas=0b10), BME680 = 0x10 (0b01)
+#   - Gas-Daten:   BME688 in 0x2C/0x2D, BME680 in 0x2A/0x2B
+#                  -> es werden 17 Bytes ab 0x1D gelesen (0x1D..0x2D)
+#   - Formel:      BME688 nutzt Boschs "high"-Formel ohne Lookup-Tabellen
+#   - Variante:    Register 0xF0 (0x00 = BME680, 0x01 = BME688)
+# Mit dem alten Treiber lieferte ein BME688 einen KONSTANTEN Gaswert
+# (~780-810 kOhm, je nach sw_err): gelesen wurde das leere 0x2A/0x2B.
+#
+# Weitere Korrekturen:
+#   - RES_HEAT_0 aus der Chip-Kalibrierung berechnet statt fest 0x73
+#   - res_heat_val (0x00) und range_sw_err (0x04) vorzeichenbehaftet
+#   - gas_valid / heat_stab werden ausgewertet: ungültige Gasmessung -> gas = None
+#   - CTRL_HUM wird vor CTRL_MEAS geschrieben (Datenblatt-Reihenfolge)
+#   - filter_size-Setter speicherte den Wert statt des Index
+# Der Treiber erkennt die Variante selbst und funktioniert weiter mit BME680.
 # ---------------------------------------------------------------------------
 
 # We have a lot of attributes for this complex sensor.
 # pylint: disable=too-many-instance-attributes
 
 """
-`bme680` - BME680 - Temperature, Humidity, Pressure & Gas Sensor
-================================================================
+`bme680` - BME680 / BME688 - Temperature, Humidity, Pressure & Gas Sensor
+=========================================================================
 
-MicroPython driver from BME680 air quality sensor, based on Adafruit_bme680
+MicroPython driver for BME680/BME688, based on Adafruit_bme680
 
 * Author(s): Limor 'Ladyada' Fried of Adafruit
              Jeff Raber (SPI support)
@@ -47,7 +60,6 @@ MicroPython driver from BME680 air quality sensor, based on Adafruit_bme680
 import time
 import math
 from micropython import const
-from ubinascii import hexlify as hex
 try:
     import struct
 except ImportError:
@@ -58,6 +70,7 @@ except ImportError:
 _BME680_CHIPID = const(0x61)
 
 _BME680_REG_CHIPID = const(0xD0)
+_BME680_REG_VARIANT_ID = const(0xF0)
 _BME680_BME680_COEFF_ADDR1 = const(0x89)
 _BME680_BME680_COEFF_ADDR2 = const(0xE1)
 _BME680_BME680_RES_HEAT_0 = const(0x5A)
@@ -66,20 +79,26 @@ _BME680_BME680_GAS_WAIT_0 = const(0x64)
 _BME680_REG_SOFTRESET = const(0xE0)
 _BME680_REG_CTRL_GAS = const(0x71)
 _BME680_REG_CTRL_HUM = const(0x72)
-_BME280_REG_STATUS = const(0xF3)
 _BME680_REG_CTRL_MEAS = const(0x74)
 _BME680_REG_CONFIG = const(0x75)
 
 _BME680_REG_PAGE_SELECT = const(0x73)
 _BME680_REG_MEAS_STATUS = const(0x1D)
-_BME680_REG_PDATA = const(0x1F)
-_BME680_REG_TDATA = const(0x22)
-_BME680_REG_HDATA = const(0x25)
+
+# Heater-Kalibrierung (Bosch coeff-Block 3, SPI: Speicherseite 1)
+_BME680_REG_RES_HEAT_VAL = const(0x00)
+_BME680_REG_RES_HEAT_RANGE = const(0x02)
+_BME680_REG_RANGE_SW_ERR = const(0x04)
 
 _BME680_SAMPLERATES = (0, 1, 2, 4, 8, 16)
 _BME680_FILTERSIZES = (0, 1, 3, 7, 15, 31, 63, 127)
 
-_BME680_RUNGAS = const(0x10)
+_BME680_RUNGAS = const(0x10)   # BME680
+_BME688_RUNGAS = const(0x20)   # BME688
+_VARIANT_BME688 = const(0x01)
+
+_HEATER_TEMP_C = const(300)
+_GAS_WAIT_0 = const(0x65)      # 37 * 4 = 148 ms
 
 _LOOKUP_TABLE_1 = (2147483647.0, 2147483647.0, 2147483647.0, 2147483647.0, 2147483647.0,
                    2126008810.0, 2147483647.0, 2130303777.0, 2147483647.0, 2147483647.0,
@@ -94,21 +113,26 @@ _LOOKUP_TABLE_2 = (4096000000.0, 2048000000.0, 1024000000.0, 512000000.0, 255744
 def _read24(arr):
     """Parse an unsigned 24-bit value as a floating point and return it."""
     ret = 0.0
-    #print([hex(i) for i in arr])
     for b in arr:
         ret *= 256.0
         ret += float(b & 0xFF)
     return ret
 
 
+def _signed8(v):
+    return v - 256 if v > 127 else v
+
+
 class Adafruit_BME680:
-    """Driver from BME680 air quality sensor
+    """Driver for BME680/BME688 air quality sensor
 
        :param int refresh_rate: Maximum number of readings per second. Faster property reads
          will be from the previous reading."""
+
+    MEASUREMENT_TIMEOUT_MS = 1000
+
     def __init__(self, *, refresh_rate=10):
-        """Check the BME680 was found, read the coefficients and enable the sensor for continuous
-           reads."""
+        """Check the sensor was found, read the coefficients and set up the heater."""
         # Siehe read_all(): solange True, loest kein Property-Zugriff eine
         # neue Messung aus (sonst 4 Messzyklen inkl. Gas-Heizung pro Lesen).
         self._hold = False
@@ -118,13 +142,17 @@ class Adafruit_BME680:
         # Check device ID.
         chip_id = self._read_byte(_BME680_REG_CHIPID)
         if chip_id != _BME680_CHIPID:
-            raise RuntimeError('Failed to find BME680! Chip ID 0x%x' % chip_id)
+            raise RuntimeError('Failed to find BME680/688! Chip ID 0x%x' % chip_id)
+
+        self._variant_id = self._read_byte(_BME680_REG_VARIANT_ID)
+        self.is_bme688 = (self._variant_id == _VARIANT_BME688)
+        self._run_gas = _BME688_RUNGAS if self.is_bme688 else _BME680_RUNGAS
 
         self._read_calibration()
 
-        # set up heater
-        self._write(_BME680_BME680_RES_HEAT_0, [0x73])
-        self._write(_BME680_BME680_GAS_WAIT_0, [0x65])
+        # set up heater (Profil 0) aus der Chip-Kalibrierung
+        self._write(_BME680_BME680_RES_HEAT_0, [self._calc_heater_resistance(_HEATER_TEMP_C)])
+        self._write(_BME680_BME680_GAS_WAIT_0, [_GAS_WAIT_0])
 
         self.sea_level_pressure = 1013.25
         """Pressure in hectoPascals at sea level. Used to calibrate ``altitude``."""
@@ -140,6 +168,8 @@ class Adafruit_BME680:
         self._adc_hum = None
         self._adc_gas = None
         self._gas_range = None
+        self._gas_valid = False
+        self._heat_stab = False
         self._t_fine = None
 
         self._last_reading = time.ticks_ms()
@@ -189,7 +219,7 @@ class Adafruit_BME680:
     @filter_size.setter
     def filter_size(self, size):
         if size in _BME680_FILTERSIZES:
-            self._filter = _BME680_FILTERSIZES[size]
+            self._filter = _BME680_FILTERSIZES.index(size)
         else:
             raise RuntimeError("Invalid size")
 
@@ -221,7 +251,7 @@ class Adafruit_BME680:
         var2 = ((calc_pres / 4) * self._pressure_calibration[7]) / 8192
         var3 = (((calc_pres / 256) ** 3) * self._pressure_calibration[9]) / 131072
         calc_pres += ((var1 + var2 + var3 + (self._pressure_calibration[6] * 128)) / 16)
-        return calc_pres/100
+        return calc_pres / 100
 
     @property
     def humidity(self):
@@ -252,27 +282,42 @@ class Adafruit_BME680:
     def altitude(self):
         """The altitude based on current ``pressure`` vs the sea level pressure
            (``sea_level_pressure``) - which you must enter ahead of time)"""
-        pressure = self.pressure # in Si units for hPascal
+        pressure = self.pressure
         return 44330.77 * (1.0 - math.pow(pressure / self.sea_level_pressure, 0.1902632))
 
     @property
+    def gas_status(self):
+        """(gas_valid, heat_stab) der letzten Messung."""
+        return self._gas_valid, self._heat_stab
+
+    @property
     def gas(self):
-        """The gas resistance in ohms"""
+        """Gaswiderstand in Ohm - oder None, wenn die Messung ungültig war
+        (gas_valid/heat_stab nicht gesetzt, z.B. erste Messung nach dem Reset
+        mit kalter Heizplatte). Aufrufer müssen None behandeln."""
         self._perform_reading()
+        if not (self._gas_valid and self._heat_stab):
+            return None
+        if self.is_bme688:
+            # Bosch calc_gas_resistance_high (float)
+            var1 = 262144 >> self._gas_range
+            var2 = (self._adc_gas - 512) * 3 + 4096
+            if var2 <= 0:
+                return None
+            return int(1000000.0 * var1 / var2)
+        # BME680: Bosch calc_gas_resistance_low
         var1 = ((1340 + (5 * self._sw_err)) * (_LOOKUP_TABLE_1[self._gas_range])) / 65536
         var2 = ((self._adc_gas * 32768) - 16777216) + var1
         var3 = (_LOOKUP_TABLE_2[self._gas_range] * var1) / 512
-        calc_gas_res = (var3 + (var2 / 2)) / var2
-        return int(calc_gas_res)
-
-    MEASUREMENT_TIMEOUT_MS = 1000
+        return int((var3 + (var2 / 2)) / var2)
 
     def read_all(self):
         """Eine EINZIGE Messung, daraus (temperatur, druck, feuchte, gas).
         Die einzelnen Properties loesen sonst jeweils eine eigene Messung
         (mit Gas-Heizung) aus - 4x pro Lesevorgang: blockiert die Event-Loop
         deutlich laenger, heizt den Sensor unnoetig auf (verfaelscht die
-        Temperatur) und mischt Werte aus vier verschiedenen Messungen."""
+        Temperatur) und mischt Werte aus vier verschiedenen Messungen.
+        gas kann None sein (siehe gas)."""
         self._hold = False
         self._perform_reading()
         self._hold = True
@@ -286,44 +331,50 @@ class Adafruit_BME680:
            calculations"""
         if self._hold:
             return  # Werte stammen aus der Messung, die read_all() gerade gemacht hat
-        expired = time.ticks_diff(self._last_reading, time.ticks_ms()) * time.ticks_diff(0, 1)
+        expired = time.ticks_diff(time.ticks_ms(), self._last_reading)
         if 0 <= expired < self._min_refresh_time:
             time.sleep_ms(self._min_refresh_time - expired)
 
         # set filter
         self._write(_BME680_REG_CONFIG, [self._filter << 2])
-        # turn on temp oversample & pressure oversample
-        self._write(_BME680_REG_CTRL_MEAS,
-                    [(self._temp_oversample << 5)|(self._pressure_oversample << 2)])
-        # turn on humidity oversample
+        # humidity oversample ZUERST - wird erst mit dem folgenden CTRL_MEAS-Write übernommen
         self._write(_BME680_REG_CTRL_HUM, [self._humidity_oversample])
-        # gas measurements enabled
-        self._write(_BME680_REG_CTRL_GAS, [_BME680_RUNGAS])
+        # temp oversample & pressure oversample (Sleep-Mode)
+        self._write(_BME680_REG_CTRL_MEAS,
+                    [(self._temp_oversample << 5) | (self._pressure_oversample << 2)])
+        # gas measurements enabled, Heizprofil 0 (nb_conv = 0)
+        self._write(_BME680_REG_CTRL_GAS, [self._run_gas])
 
         ctrl = self._read_byte(_BME680_REG_CTRL_MEAS)
         ctrl = (ctrl & 0xFC) | 0x01  # enable single shot!
         self._write(_BME680_REG_CTRL_MEAS, [ctrl])
-        new_data = False
+
         # WICHTIG: frueher ohne Timeout - antwortet der Sensor nicht mehr
         # (I2C-Aussetzer), lief diese Schleife endlos und fror das ganze
         # Geraet ein. Jetzt nach MEASUREMENT_TIMEOUT_MS mit Fehler abbrechen
         # (wird vom Aufrufer als "Sensor nicht verfuegbar" behandelt).
         t_start = time.ticks_ms()
-        while not new_data:
-            data = self._read(_BME680_REG_MEAS_STATUS, 15)
-            new_data = data[0] & 0x80 != 0
-            if new_data:
+        while True:
+            data = self._read(_BME680_REG_MEAS_STATUS, 17)   # 0x1D .. 0x2D
+            if data[0] & 0x80:
                 break
             if time.ticks_diff(time.ticks_ms(), t_start) > self.MEASUREMENT_TIMEOUT_MS:
-                raise OSError("BME680: Messung nach %d ms nicht fertig" % self.MEASUREMENT_TIMEOUT_MS)
+                raise OSError("BME68x: Messung nach %d ms nicht fertig" % self.MEASUREMENT_TIMEOUT_MS)
             time.sleep(0.005)
         self._last_reading = time.ticks_ms()
 
         self._adc_pres = _read24(data[2:5]) / 16
         self._adc_temp = _read24(data[5:8]) / 16
         self._adc_hum = struct.unpack('>H', bytes(data[8:10]))[0]
-        self._adc_gas = int(struct.unpack('>H', bytes(data[13:15]))[0] / 64)
-        self._gas_range = data[14] & 0x0F
+
+        if self.is_bme688:
+            msb, lsb = data[15], data[16]   # 0x2C, 0x2D
+        else:
+            msb, lsb = data[13], data[14]   # 0x2A, 0x2B
+        self._adc_gas = (msb << 2) | (lsb >> 6)
+        self._gas_range = lsb & 0x0F
+        self._gas_valid = bool(lsb & 0x20)
+        self._heat_stab = bool(lsb & 0x10)
 
         var1 = (self._adc_temp / 8) - (self._temp_calibration[0] * 2)
         var2 = (var1 * self._temp_calibration[1]) / 2048
@@ -338,21 +389,36 @@ class Adafruit_BME680:
         coeff += self._read(_BME680_BME680_COEFF_ADDR2, 16)
 
         coeff = list(struct.unpack('<hbBHhbBhhbbHhhBBBHbbbBbHhbb', bytes(coeff[1:39])))
-        # print("\n\n",coeff)
         coeff = [float(i) for i in coeff]
         self._temp_calibration = [coeff[x] for x in [23, 0, 1]]
         self._pressure_calibration = [coeff[x] for x in [3, 4, 5, 7, 8, 10, 9, 12, 13, 14]]
         self._humidity_calibration = [coeff[x] for x in [17, 16, 18, 19, 20, 21, 22]]
-        self._gas_calibration = [coeff[x] for x in [25, 24, 26]]
+        self._gas_calibration = [coeff[x] for x in [25, 24, 26]]   # par_g1, par_g2, par_g3
 
         # flip around H1 & H2
         self._humidity_calibration[1] *= 16
         self._humidity_calibration[1] += self._humidity_calibration[0] % 16
         self._humidity_calibration[0] /= 16
 
-        self._heat_range = (self._read_byte(0x02) & 0x30) / 16
-        self._heat_val = self._read_byte(0x00)
-        self._sw_err = (self._read_byte(0x04) & 0xF0) / 16
+        # Heater-Kalibrierung - Register 0x00/0x02/0x04 sind korrekt (Bosch-API),
+        # nur die Vorzeichen fehlten bisher.
+        self._heat_range = (self._read_byte(_BME680_REG_RES_HEAT_RANGE) & 0x30) >> 4
+        self._heat_val = _signed8(self._read_byte(_BME680_REG_RES_HEAT_VAL))
+        sw = (self._read_byte(_BME680_REG_RANGE_SW_ERR) & 0xF0) >> 4
+        self._sw_err = sw - 16 if sw > 7 else sw   # signed 4 bit, nur BME680-Formel
+
+    def _calc_heater_resistance(self, target_temp_c, amb_temp_c=25):
+        """Bosch calc_res_heat (float): Registerwert für RES_HEAT_x."""
+        target_temp_c = min(max(target_temp_c, 200), 400)
+        par_g1, par_g2, par_g3 = self._gas_calibration
+        var1 = (par_g1 / 16.0) + 49.0
+        var2 = ((par_g2 / 32768.0) * 0.0005) + 0.00235
+        var3 = par_g3 / 1024.0
+        var4 = var1 * (1.0 + (var2 * target_temp_c))
+        var5 = var4 + (var3 * amb_temp_c)
+        res_heat = 3.4 * ((var5 * (4.0 / (4.0 + self._heat_range)) *
+                           (1.0 / (1.0 + (self._heat_val * 0.002)))) - 25)
+        return int(min(max(res_heat, 0), 255))
 
     def _read_byte(self, register):
         """Read a byte register value and return it"""
@@ -364,8 +430,9 @@ class Adafruit_BME680:
     def _write(self, register, values):
         raise NotImplementedError()
 
+
 class BME680_I2C(Adafruit_BME680):
-    """Driver for I2C connected BME680.
+    """Driver for I2C connected BME680/BME688.
 
         :param i2c: I2C device object
         :param int address: I2C device address
@@ -397,7 +464,7 @@ class BME680_I2C(Adafruit_BME680):
 
 
 class BME680_SPI(Adafruit_BME680):
-    """Driver for SPI connected BME680.
+    """Driver for SPI connected BME680/BME688.
 
         :param spi: SPI device object, configured
         :param cs: Chip Select Pin object, configured to OUT mode
@@ -428,7 +495,7 @@ class BME680_SPI(Adafruit_BME680):
             if self._debug:
                 print("\t${:x} read ".format(register), " ".join(["{:02x}".format(i) for i in result]))
         except Exception as e:
-            print (e)
+            print(e)
             result = None
         finally:
             self._cs(1)
@@ -450,7 +517,7 @@ class BME680_SPI(Adafruit_BME680):
             if self._debug:
                 print("\t${:x} write".format(register), " ".join(["{:02x}".format(i) for i in values]))
         except Exception as e:
-            print (e)
+            print(e)
         finally:
             self._cs(1)
 

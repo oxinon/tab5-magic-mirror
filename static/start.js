@@ -122,7 +122,7 @@ function refreshMirror() {
     });
     let extHtml = '';
     extList.forEach(ext => {
-      extHtml += '<div class="mirror-tile" style="margin-top:10px;"><div class="mirror-title">' +
+      extHtml += '<div class="mirror-tile"><div class="mirror-title">' +
         escHtml(ext.name || 'Extern') + '</div><div class="mirror-value">' +
         (ext.ok ? (fmtMetric(ext.temp_c, 1, '°C') + ' · ' + fmtMetric(ext.humidity, 0, '%') +
           ' · IAQ ' + fmtMetric(ext.iaq_score, 0, '')) : 'nicht verfügbar') + '</div></div>';
@@ -132,6 +132,7 @@ function refreshMirror() {
     if (!extContainer) {
       extContainer = document.createElement('div');
       extContainer.id = 'mirror-external-sources';
+      extContainer.className = 'mirror-ext';
       grid.after(extContainer);
     }
     extContainer.innerHTML = extHtml;

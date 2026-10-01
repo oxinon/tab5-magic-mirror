@@ -10,18 +10,14 @@ das Web-UI zu öffnen:
      direkt vor dem Gerät und muss sich selbst erst mit "Tab5-Setup"
      verbinden, um die WLAN-Zugangsdaten übers Web-UI (/system)
      einzurichten. Alles Weitere an WLAN-Konfiguration passiert bewusst
-     NICHT mehr hier (siehe screens/settings.py-Historie/HANDOFF.md),
+     NICHT mehr hier (siehe screens/settings.py-Historie),
      sondern ausschließlich im Web-UI.
   2. Helligkeit: Slider, identisch zum früheren Settings-Screen.
 
-Zusätzlich jetzt auch ein einfacher SCREEN-WECHSLER zwischen genau zwei
-m5ui.M5Page-Bildschirmen (Haupt-Dashboard und das Sensor-Dashboard für
-den internen BME688, siehe screens/sensor_history_screen.py) - bewusst
-nicht wieder die volle Vier-Screens-Architektur von früher, nur dieser
-eine Zusatz-Screen. Das Menü merkt sich, auf welcher Page es gerade
-geöffnet wurde ("_active_page"), damit sein eigenes Overlay auf dem
-jeweils AKTUELL SICHTBAREN Screen erscheint, egal von welcher Seite aus
-man es öffnet.
+Zusätzlich ein SCREEN-WECHSLER zwischen den (bis zu 4) Dashboard-
+Profilen (siehe config.py "screens.dashboards"). Das frühere separate
+Sensor-Dashboard wurde entfernt (zu rechenintensiv) und durch ein
+viertes Dashboard-Profil ersetzt.
 
 Live-Aktualisierung des WLAN-Status über einen LVGL-Timer, solange das
 Menü offen ist (Timer wird beim Schließen sauber gelöscht).
@@ -38,6 +34,10 @@ from i18n import STRINGS
 from widgets import lv_const
 from lvgl_safety import lvgl_safe_callback
 import wifi_manager
+try:
+    import net_config
+except ImportError:
+    net_config = None
 import sys
 
 
@@ -80,7 +80,7 @@ class BurgerMenu:
         self.on_brightness_changed = on_brightness_changed
         self.switch_to_dashboard = switch_to_dashboard
         self.switch_to_sensor_screen = switch_to_sensor_screen
-        # Multi-Dashboard-Feature (siehe HANDOFF.md) - switch_dashboard_
+        # Multi-Dashboard-Feature - switch_dashboard_
         # profile: Funktion(profile_id). get_dashboard_profiles: Funktion()
         # -> Liste von {"id","name"} (genau 2 Einträge erwartet, siehe
         # config.py "screens.dashboards"). get_active_dashboard_id:
@@ -182,7 +182,18 @@ class BurgerMenu:
         self._wifi_password_label.set_style_text_color(_hex(COLORS["amber"]), 0)
 
         self._refresh_wifi_status()
-        self._status_timer = lv.timer_create(lambda t: self._refresh_wifi_status(), 3000, None)
+        # AUDIT-FIX (Nutzer-Log: "RuntimeError: schedule queue full" direkt
+        # nach dem WLAN-Verbindungsaufbau) - dieser 3s-Timer lief bisher
+        # OHNE @lvgl_safe_callback-Sicherheitsnetz, anders als jeder andere
+        # lv.timer_create()-Aufruf in diesem Projekt (siehe dashboard.py/
+        # widget_catalog.py/sensor_history_screen.py). Eine Exception in
+        # self.wifi_mgr.status() (z.B. während des WLAN-Verbindungsaufbaus,
+        # wenn sich Modus/IP mitten in der Abfrage ändern) reißt dadurch
+        # unbehandelt den m5ui/LVGL-Scheduler mit - genau der Mechanismus,
+        # der schon in config.py::save() dokumentiert ist.
+        self._status_timer = lv.timer_create(
+            lvgl_safe_callback(label="Burger-Menü-WLAN-Status")(lambda t: self._refresh_wifi_status()),
+            3000, None)
 
     def _refresh_wifi_status(self):
         status = self.wifi_mgr.status()
@@ -192,8 +203,26 @@ class BurgerMenu:
             "ap": STRINGS["wifi.mode_ap"],
         }.get(mode, STRINGS["wifi.mode_unknown"])
         self._wifi_mode_label.set_text("%s: %s" % (STRINGS["wifi.mode"], mode_text))
-        self._wifi_ssid_label.set_text("%s: %s" % (STRINGS["wifi.ssid"], status.get("ssid") or "--"))
-        self._wifi_ip_label.set_text("%s: %s" % (STRINGS["wifi.ip"], status.get("ip") or "--"))
+        ssid_text = status.get("ssid") or "--"
+        ip_text = status.get("ip") or "--"
+        # LAN-Modul / Sensor-AP (net_config.py): im Modus "nur mit LAN" hat
+        # das WLAN keine Heimnetz-Adresse - dann die LAN-Adresse zeigen,
+        # damit das Web-UI auffindbar bleibt.
+        if net_config is not None:
+            try:
+                ap = net_config.sensor_ap_status()
+                lan = net_config.lan_status()
+                if mode not in ("sta", "ap") and ap.get("active"):
+                    self._wifi_mode_label.set_text("%s: Eigener AP" % STRINGS["wifi.mode"])
+                    ssid_text = "%s (%s)" % (ap.get("ssid") or "--", ap.get("ip") or "--")
+                if lan.get("ip"):
+                    ip_text = ("LAN %s" % lan["ip"]) if ip_text == "--" else ("%s / LAN %s" % (ip_text, lan["ip"]))
+                elif lan.get("enabled"):
+                    ip_text = "%s / LAN: %s" % (ip_text, lan.get("state"))
+            except Exception:
+                pass
+        self._wifi_ssid_label.set_text("%s: %s" % (STRINGS["wifi.ssid"], ssid_text))
+        self._wifi_ip_label.set_text("%s: %s" % (STRINGS["wifi.ip"], ip_text))
         rssi = status.get("rssi")
         # Ein leeres Label nimmt im Flex-Layout trotzdem eine eigene Zeile
         # PLUS einen vollen pad_row-Abstand ein - bei ohnehin schon knapper
@@ -242,8 +271,7 @@ class BurgerMenu:
         self._brightness_value_label.set_text("%d%%" % self.cfg.get("brightness", 80))
 
     def _build_screen_switch_section(self, panel):
-        # Reihenfolge auf Nutzerwunsch: Dashboard 1, Dashboard 2,
-        # Sensor-Dashboard, (Schließen-Button separat unten in open()).
+        # Reihenfolge: Dashboard 1-4 (Schließen-Button separat unten in open()).
         # WICHTIG: JEDER Button läuft über self._switch() statt den
         # jeweiligen Callback direkt aufzurufen - self._switch() schließt
         # das Menü ZUERST (löscht Overlay/Panel/Timer sauber), BEVOR der
@@ -252,7 +280,7 @@ class BurgerMenu:
         # eigenen Umschalt-Button, der NACH dem Wechsel noch sein
         # eigenes Label aktualisieren wollte, ist genau daran gescheitert
         # (LvReferenceError: page.clean() hatte das Label da schon
-        # gelöscht) - siehe HANDOFF.md für die vollständige Fehlermeldung.
+        # gelöscht).
         title = lv.label(panel)
         title.set_text("BILDSCHIRM")
         title.set_style_text_font(lv.font_montserrat_24, 0)
@@ -269,15 +297,19 @@ class BurgerMenu:
             label.center()
             btn.add_event_cb(lambda e: self._switch(switch_fn), lv.EVENT.CLICKED, None)
 
-        # Dashboard-Profil-Buttons (Multi-Dashboard-Feature, siehe
-        # HANDOFF.md) - je einer pro (genau 2) Profil, ersetzt den
+        # Dashboard-Profil-Buttons (Multi-Dashboard-Feature)
+        # - je einer pro Profil (inzwischen 4, siehe
+        # config.py DEFAULTS["screens"]["dashboards"]), ersetzt den
         # früheren einzelnen generischen "DASHBOARD"-Button. Fällt auf
         # genau diesen alten generischen Button zurück, falls main.py die
         # nötigen Callbacks (noch) nicht mitgibt - z.B. während einer
-        # Übergangsphase ohne Multi-Dashboard-Wiring.
+        # Übergangsphase ohne Multi-Dashboard-Wiring. [:4]: die Panel-Höhe
+        # oben ist auf 4 Bildschirm-Buttons ausgelegt (vorher 3 Profile +
+        # Sensor-Dashboard) - ein fünftes Profil würde einfach nicht mehr
+        # angezeigt, statt das Panel zu sprengen.
         profiles = []
         if self.switch_dashboard_profile is not None and self.get_dashboard_profiles is not None:
-            profiles = self.get_dashboard_profiles()[:2]
+            profiles = self.get_dashboard_profiles()[:4]
 
         if len(profiles) >= 2:
             for p in profiles:
@@ -287,13 +319,11 @@ class BurgerMenu:
         else:
             _add_button("DASHBOARD", self.switch_to_dashboard)
 
-        if self.switch_to_sensor_screen is not None:
-            _add_button("SENSOR-DASHBOARD", self.switch_to_sensor_screen)
 
     @lvgl_safe_callback(label="Bildschirmwechsel")
     def _switch(self, switch_fn):
         # Absicherung läuft jetzt über @lvgl_safe_callback (Optimierungs-
-        # Backlog Punkt 2, siehe HANDOFF.md) statt über ein eigenes
+        # Backlog Punkt 2) statt über ein eigenes
         # try/except - der Decorator übernimmt inzwischen genau das hier
         # zuerst eingeführte sys.print_exception()-Verhalten (voller
         # Traceback mit Zeilennummer statt nur der Fehlermeldung, sonst
@@ -311,7 +341,7 @@ class BurgerMenu:
     def _on_brightness_changed(self, e):
         # cfg_save wird von main.py inzwischen als config.request_save
         # (nicht mehr config.save) hereingereicht - siehe Optimierungs-
-        # Backlog Punkt 3 (Debounced Config-Save, HANDOFF.md): genau
+        # Backlog Punkt 3 (Debounced Config-Save): genau
         # DIESER Slider war der eigentliche Auslöser für diesen Backlog-
         # Punkt (siehe config.py::save()-Docstring) - ein Sliderzug feuert
         # potenziell viele VALUE_CHANGED-Events in schneller Folge, und

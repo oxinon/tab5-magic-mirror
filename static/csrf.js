@@ -46,3 +46,47 @@ window.fetch = function(input, init) {
   }
   return _originalFetch(input, init);
 };
+
+// ---------------------------------------------------------------------------
+// Kopfzeilen-Status (v5, gemeinsames Design mit dc-monitor/NanoC6):
+// zwei Pills oben rechts auf JEDER Seite - WLAN und Auslastung. Status wird
+// nie nur über Farbe gezeigt, sondern immer mit Symbol + Text. Bewusst
+// selten abgefragt (30 s) und über pollEvery(), also pausiert im
+// Hintergrund-Tab - beide Endpunkte sind billig (reine Dict-Ausgabe).
+// ---------------------------------------------------------------------------
+function setPill(id, kind, icon, text, title) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.className = 'pill' + (kind ? ' ' + kind : '');
+  el.innerHTML = '<i>' + icon + '</i>' + escHtml(text);
+  if (title) el.title = title;
+}
+
+function updateHeaderStatus() {
+  const wifi = fetch('/api/wifi-status').then(r => r.json()).then(s => {
+    if (s.mode === 'sta') {
+      const rssi = s.rssi;
+      const weak = rssi != null && rssi < -75;
+      setPill('hdr-wifi', weak ? 'warn' : 'ok', weak ? '!' : '✓',
+              (s.ssid || 'WLAN') + (rssi != null ? ' · ' + rssi + ' dBm' : ''),
+              'IP ' + (s.ip || '-'));
+    } else if (s.mode === 'ap') {
+      setPill('hdr-wifi', 'info', 'i', 'Access Point', 'IP ' + (s.ip || '-'));
+    } else {
+      setPill('hdr-wifi', 'warn', '?', 'WLAN unbekannt');
+    }
+  }).catch(() => setPill('hdr-wifi', 'bad', '×', 'Offline'));
+  const load = fetch('/api/load').then(r => r.json()).then(d => {
+    if (!d || !d.verdict) { setPill('hdr-load', '', '…', 'Messung läuft'); return; }
+    const kind = d.verdict === 'entspannt' ? 'ok' : (d.verdict === 'ueberlastet' ? 'bad' : 'warn');
+    setPill('hdr-load', kind, kind === 'ok' ? '✓' : '!',
+            d.verdict === 'ueberlastet' ? 'überlastet' : d.verdict,
+            'Verzögerung Ø ' + d.lag_avg_ms + ' ms, max. ' + d.lag_max_ms + ' ms');
+  }).catch(() => {});
+  return Promise.all([wifi, load]);
+}
+
+if (document.getElementById('hdr-wifi')) {
+  updateHeaderStatus();
+  pollEvery(updateHeaderStatus, 30000);
+}

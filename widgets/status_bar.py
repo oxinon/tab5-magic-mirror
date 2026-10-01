@@ -98,7 +98,7 @@ class StatusBar:
             # Bisher OHNE jede Absicherung - eine Exception in
             # on_menu_pressed() (z.B. burger_menu.py) hätte den kompletten
             # m5ui/LVGL-Scheduler mitgerissen (siehe lvgl_safety.py-
-            # Docstring). Optimierungs-Backlog Punkt 2, siehe HANDOFF.md.
+            # Docstring). Optimierungs-Backlog Punkt 2.
             @lvgl_safe_callback(label="Burger-Menü-Button")
             def _on_menu_click(e):
                 on_menu_pressed()
@@ -117,17 +117,13 @@ class StatusBar:
         self.charge_icon.set_pos(1178, 20)
         self.charge_icon.add_flag(lv.obj.FLAG.HIDDEN)
 
-        # Akku-Icon + Prozent-Text (ganz rechts)
+        # Akku-Icon (ganz rechts). Nutzerwunsch: keine Prozent-/Spannungs-
+        # Anzeige mehr in der Statusleiste - die Werte stehen weiterhin auf
+        # der /system-Seite im Web-UI.
         self.battery_icon = lv.label(self.bar)
         self.battery_icon.set_style_text_font(lv.font_montserrat_16, 0)
         self.battery_icon.set_pos(1200, 20)
-
-        self.battery_label = lv.label(self.bar)
-        self.battery_label.set_style_text_font(lv.font_montserrat_16, 0)
-        # x etwas weiter links als der Akku-Icon selbst (1200) - "100%"
-        # allein passte bei x=1200 bequem, "100% · 8.4V" ist deutlich
-        # breiter und würde sonst am rechten Bildschirmrand (1280) anstoßen.
-        self.battery_label.set_pos(1150, 40)
+        self.battery_icon.set_style_text_color(_hex(COLORS["fg"]), 0)
 
         self.set_wifi_connected(False)
         self.set_battery(100)
@@ -138,17 +134,15 @@ class StatusBar:
 
     def set_battery(self, percent, charging=False, voltage_mv=None):
         percent = max(0, min(100, percent))
-        self.battery_icon.set_text(_battery_symbol(percent))
-        color = COLORS["red"] if percent <= 15 and not charging else COLORS["fg"]
-        self.battery_icon.set_style_text_color(_hex(color), 0)
-        # Spannung direkt neben der Prozentangabe (Nutzerwunsch), nicht
-        # als separates Element - voltage_mv ist optional/None, solange
-        # main.py sie (noch) nicht mitgibt, dann bleibt es bei "100%"
-        # wie bisher.
-        if voltage_mv is not None:
-            self.battery_label.set_text("%d%% \u00b7 %.1fV" % (percent, voltage_mv / 1000))
-        else:
-            self.battery_label.set_text("%d%%" % percent)
+        # Nutzerwunsch: Symbol IMMER hell (keine rote Warnfarbe mehr) - ohne
+        # eingesteckten Akku (Versorgung nur über USB) schwankt der
+        # gemessene Wert um die 15%-Schwelle, und das Symbol wechselte
+        # ständig zwischen Rot und Weiß. Nur das Symbol selbst neu setzen,
+        # wenn es sich ändert (spart unnötiges Neuzeichnen).
+        symbol = _battery_symbol(percent)
+        if symbol != getattr(self, "_last_symbol", None):
+            self._last_symbol = symbol
+            self.battery_icon.set_text(symbol)
 
         if charging:
             self.charge_icon.remove_flag(lv.obj.FLAG.HIDDEN)
