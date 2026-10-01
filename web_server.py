@@ -48,6 +48,7 @@ Bereitgestellte Routen:
   GET  /api/sensor-extras        -> Differenzdruck + Mikrofon (Stand und Einstellungen)
   POST /sensor-extras/save       -> Differenzdruck-Umkehrung/-Nullpunkt, Mikrofon-Offset (JSON)
   POST /api/diff-zero            -> {"action": "zero"|"reset"} Differenzdruck-Nullabgleich
+  POST /api/upload-logo-bin?name= -> fertig umgewandeltes Logo (im Browser erzeugt), gestreamt
   POST /api/noise-calibrate      -> {"reference_db": ..} Mikrofon-Offset aus Referenzpegel
   POST /api/noise-reset          -> Spitzenwert des Pegels zurücksetzen
   POST /network/save             -> DHCP/statisch für WLAN und LAN-Modul speichern
@@ -539,6 +540,76 @@ def _json_script(obj):
 
 
 _LOGO_NAME_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+
+
+# Logo-Upload (wie beim Core2 SensorHub): der BROWSER liest das Bild (PNG,
+# JPG, WebP, SVG, ...), skaliert es und wandelt es ins Anzeigeformat des
+# Logo-Widgets um (RGB565A8, siehe png_convert.py-Docstring: 2 Byte Breite,
+# 2 Byte Höhe, B*H*2 Byte RGB565, B*H Byte Alpha). Das Tab5 prüft nur noch
+# Kopf und Länge und schreibt die Daten stückweise in die Datei - keine
+# Bild-Dekodierung auf dem Gerät, kein großer Puffer im RAM.
+LOGO_BIN_MAX_W = png_convert.MAX_WIDTH
+LOGO_BIN_MAX_H = png_convert.MAX_HEIGHT
+LOGO_BIN_MAX_BYTES = 4 + LOGO_BIN_MAX_W * LOGO_BIN_MAX_H * 3
+
+
+async def _receive_logo_bin(reader, writer, headers, query_fields):
+    """POST /api/upload-logo-bin?name=<name> (Body: fertige .bin-Datei)."""
+    def _fail(status, msg):
+        _close_after(writer)   # Body ist (teilweise) ungelesen - Verbindung danach schließen
+        return _send(writer, status, "application/json", json.dumps({"ok": False, "msg": msg}))
+
+    if not _consteq(headers.get("x-csrf-token"), CSRF_TOKEN):
+        await _fail("403 Forbidden", "Ungültiges oder fehlendes CSRF-Token - bitte die Seite neu laden.")
+        return
+    origin = headers.get("origin")
+    if origin is not None and origin.split("://", 1)[-1] != headers.get("host", ""):
+        await _fail("403 Forbidden", "Ungültiger Origin.")
+        return
+    try:
+        length = int(headers.get("content-length", 0))
+    except ValueError:
+        length = -1
+    if length <= 4 or length > LOGO_BIN_MAX_BYTES:
+        await _fail("413 Payload Too Large", "Bilddaten fehlen oder sind zu groß (max. %dx%d Pixel)."
+                    % (LOGO_BIN_MAX_W, LOGO_BIN_MAX_H))
+        return
+    name = _safe_logo_basename(query_fields.get("name") or "logo1")
+    if name is None or _os is None:
+        await _fail("400 Bad Request", "Ungültiger Dateiname (erlaubt: Buchstaben, Ziffern, _ und -, max. 32 Zeichen).")
+        return
+    save_path = STATIC_DIR + "/" + name + ".bin"
+    tmp_path = save_path + ".tmp"
+    try:
+        head = await asyncio.wait_for(reader.readexactly(4), BODY_TIMEOUT_S)
+        w = head[0] | (head[1] << 8)
+        h = head[2] | (head[3] << 8)
+        if not (1 <= w <= LOGO_BIN_MAX_W and 1 <= h <= LOGO_BIN_MAX_H) or length != 4 + w * h * 3:
+            await _fail("400 Bad Request", "Bilddaten passen nicht zum Format (Größe %dx%d, %d Bytes)." % (w, h, length))
+            return
+        left = length - 4
+        with open(tmp_path, "wb") as f:
+            f.write(head)
+            while left > 0:
+                chunk = await asyncio.wait_for(reader.read(min(2048, left)), BODY_TIMEOUT_S)
+                if not chunk:
+                    raise ValueError("Upload unvollständig")
+                f.write(chunk)
+                left -= len(chunk)
+        try:
+            _os.remove(save_path)
+        except OSError:
+            pass
+        _os.rename(tmp_path, save_path)
+        print("Web-UI: Logo gespeichert:", save_path, "%dx%d" % (w, h))
+        await _send(writer, "200 OK", "application/json",
+                     json.dumps({"ok": True, "path": save_path, "w": w, "h": h}))
+    except Exception as e:
+        try:
+            _os.remove(tmp_path)
+        except Exception:
+            pass
+        await _fail("400 Bad Request", "Upload fehlgeschlagen: %s" % e)
 
 
 def _safe_logo_basename(name):
@@ -1249,22 +1320,37 @@ def _widget_details_html(w):
         return (
             '<details class="widget-details" open>'
             '<summary>Bild-Datei</summary>'
-            '<label>PNG direkt hochladen (wird automatisch umgewandelt)</label>'
-            '<input type="file" class="f-logo-upload" accept="image/png" '
-            'onchange="uploadLogo(this)">'
-            '<div class="hint">Max. %dx%d Pixel - größere Bilder vorher verkleinern. '
-            'Wird automatisch ins passende Format umgewandelt und unten eingetragen.</div>'
+            '<label>Bild auswählen (PNG, JPG, WebP, SVG ...)</label>'
+            '<input type="file" class="f-logo-upload" accept="image/*" onchange="logoLoad(this)">'
+            '<div class="hint">Das Bild wird im Browser verkleinert und umgewandelt - beliebige Größe und '
+            'Formate, Transparenz bleibt erhalten. Die Vorschau zeigt es so, wie es auf dem Tab5 erscheint.</div>'
+            '<div class="row">'
+            '<div><label>Passend für</label><select class="f-logo-fit" onchange="logoConvert(this)">'
+            '<option value="260x150">1 Kachel (max. 260 x 150)</option>'
+            '<option value="560x150">2 Kacheln breit (max. 560 x 150)</option>'
+            '<option value="560x320">2 x 2 Kacheln (max. 560 x 320)</option>'
+            '</select></div>'
+            '<div><label>Größe: <span class="f-logo-scale-val">100</span> %%</label>'
+            '<input type="range" class="f-logo-scale" min="20" max="100" value="100" oninput="logoConvert(this)"></div>'
+            '<div><label>Farben</label><select class="f-logo-color" onchange="logoConvert(this)">'
+            '<option value="original">Original</option>'
+            '<option value="light">Dunkle Schrift aufhellen</option>'
+            '<option value="white">Einfarbig weiß</option>'
+            '<option value="accent">Einfarbig Akzentfarbe</option>'
+            '</select></div>'
+            '</div>'
+            '<canvas class="f-logo-preview" width="560" height="170" data-max-w="%d" data-max-h="%d" '
+            'style="width:100%%;max-width:560px;display:block;margin-top:10px;border:1px solid var(--line);'
+            'border-radius:8px;background:#000;"></canvas>'
+            '<div class="btn-row"><button type="button" class="f-logo-upload-btn" onclick="logoUpload(this)" disabled>'
+            'Hochladen</button></div>'
             '<div class="f-logo-upload-status hint"></div>'
             '<label>Dateiname (aktuell verwendete Datei)</label>'
             '<input type="text" class="f-file" value="%s" placeholder="logo1.bin">'
             '<label>Vorhandene hochgeladene Logos</label>'
             '<div class="f-logo-list hint">lädt...</div>'
-            '<div class="hint">Alternativ weiterhin manuell möglich: erst mit '
-            '<code>python3 tools/png_to_lvgl.py meinlogo.png %s --size 160x160</code> '
-            '(eine Kachel) bzw. <code>--size 560x160</code> (zwei Kacheln) umwandeln, '
-            'dann per <code>mpremote cp</code> auf den Tab5 kopieren.</div>'
             '</details>'
-        ) % (png_convert.MAX_WIDTH, png_convert.MAX_HEIGHT, w.get("file", ""), w.get("file") or "logo1.bin")
+        ) % (LOGO_BIN_MAX_W, LOGO_BIN_MAX_H, w.get("file", ""))
 
     if wtype == "clock":
         return (
@@ -1607,7 +1693,7 @@ window.PAGE_DATA = {cols: __COLS__, rows: __ROWS__, profileId: __PROFILE_ID_JSON
   chartMetrics: __CHART_METRICS_JSON__, chartSensors: __CHART_SENSORS_JSON__,
   chartRanges: __CHART_RANGES_JSON__};
 </script>
-<script src="/static/dashboard.js?v=7"></script>
+<script src="/static/dashboard.js?v=8"></script>
 
 """
 
@@ -2719,6 +2805,12 @@ async def _handle_request(reader, writer, request_line):
                              'WWW-Authenticate: Basic realm="Tab5"\r\n')
                 return
             _auth_fails.pop(peer_ip, None)
+
+        if path == "/api/upload-logo-bin" and method == "POST":
+            # Fertig umgewandeltes Logo (im Browser erzeugt) - wird direkt in
+            # die Datei gestreamt statt erst komplett in den RAM gelesen.
+            await _receive_logo_bin(reader, writer, headers, query_fields)
+            return
 
         body = b""
         if method == "POST":

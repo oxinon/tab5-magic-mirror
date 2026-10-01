@@ -34,6 +34,7 @@ function loadLogoList(block) {
         return b;
       };
       row.appendChild(label);
+      row.appendChild(makeBtn('ansehen', b => logoShowExisting(b, logo.name)));
       row.appendChild(makeBtn('verwenden', b => useExistingLogo(b, logo.name, logo.path)));
       row.appendChild(makeBtn('löschen', b => deleteLogo(b, logo.name)));
       listEl.appendChild(row);
@@ -65,50 +66,151 @@ function deleteLogo(buttonEl, name) {
   });
 }
 
-function uploadLogo(inputEl) {
-  const file = inputEl.files[0];
+// ---- Logo: Umwandlung im Browser (wie beim Core2 SensorHub) ----------
+// Der Browser liest das Bild (jedes Format, das er anzeigen kann),
+// verkleinert es sauber und erzeugt direkt das Anzeigeformat des Tab5
+// (RGB565A8: 2 Byte Breite, 2 Byte Höhe, B*H*2 Byte RGB565 little-endian,
+// B*H Byte Alpha). Das Tab5 muss nichts mehr dekodieren - es prüft nur Kopf
+// und Länge und speichert die Datei (web_server.py::_receive_logo_bin()).
+const LOGO_ACCENT = [201, 161, 90];   // Akzentfarbe der Tab5-Oberfläche (theme.py)
+
+function logoBlock(el) { return el.closest('.widget-block'); }
+
+function logoLoad(inputEl) {
+  const file = inputEl.files && inputEl.files[0];
   if (!file) return;
-  const block = inputEl.closest('.widget-block');
+  const block = logoBlock(inputEl);
+  const statusEl = block.querySelector('.f-logo-upload-status');
+  const img = new Image();
+  img.onload = () => {
+    block._logoImg = img;
+    block._logoName = file.name.replace(/\.[^.]+$/, '');
+    block._logoVector = /svg/i.test(file.type || file.name);
+    logoConvert(inputEl);
+  };
+  img.onerror = () => { statusEl.textContent = 'Dieses Bild kann der Browser nicht lesen.'; };
+  img.src = URL.createObjectURL(file);
+}
+
+function logoScaled(img, iw, ih, w, h) {
+  // in Halbierungsschritten verkleinern -> saubere Kanten auch bei großen Bildern
+  let src = img, sw = iw, sh = ih;
+  while (sw / 2 >= w && sh / 2 >= h) {
+    const c = document.createElement('canvas');
+    c.width = Math.round(sw / 2); c.height = Math.round(sh / 2);
+    const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(src, 0, 0, c.width, c.height);
+    src = c; sw = c.width; sh = c.height;
+  }
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(src, 0, 0, w, h);
+  return g.getImageData(0, 0, w, h);
+}
+
+function logoPixel(r, g, b, mode) {
+  if (mode === 'white') return [238, 240, 242];
+  if (mode === 'accent') return LOGO_ACCENT;
+  if (mode === 'light') {
+    // dunkle, (fast) farblose Pixel (graue/schwarze Schrift) aufhellen, Farben behalten
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    if (mx - mn < 50 && (mx + mn) / 2 < 128) return [255 - r, 255 - g, 255 - b];
+  }
+  return [r, g, b];
+}
+
+function logoMakeBin(id) {
+  const w = id.width, h = id.height, n = w * h, d = id.data;
+  const out = new Uint8Array(4 + n * 3);
+  out[0] = w & 255; out[1] = w >> 8; out[2] = h & 255; out[3] = h >> 8;
+  for (let i = 0; i < n; i++) {
+    const r = d[i * 4], g = d[i * 4 + 1], b = d[i * 4 + 2];
+    const v = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+    out[4 + i * 2] = v & 255; out[5 + i * 2] = v >> 8;
+    out[4 + n * 2 + i] = d[i * 4 + 3];
+  }
+  return out;
+}
+
+function logoDrawPreview(block, id) {
+  // Vorschau in Originalgröße auf dunklem Grund (wie die Kachel auf dem Tab5)
+  const canvas = block.querySelector('.f-logo-preview');
+  canvas.height = Math.max(170, id.height + 20);
+  const g = canvas.getContext('2d');
+  g.fillStyle = '#000'; g.fillRect(0, 0, canvas.width, canvas.height);
+  const tmp = document.createElement('canvas'); tmp.width = id.width; tmp.height = id.height;
+  tmp.getContext('2d').putImageData(id, 0, 0);
+  g.drawImage(tmp, Math.round((canvas.width - id.width) / 2), Math.round((canvas.height - id.height) / 2));
+}
+
+function logoConvert(el) {
+  const block = logoBlock(el);
+  const img = block._logoImg;
+  const scale = parseInt(block.querySelector('.f-logo-scale').value, 10) || 100;
+  block.querySelector('.f-logo-scale-val').textContent = scale;
+  if (!img) return;
+  const canvas = block.querySelector('.f-logo-preview');
+  const maxW = parseInt(canvas.dataset.maxW, 10) || 560, maxH = parseInt(canvas.dataset.maxH, 10) || 320;
+  const fit = block.querySelector('.f-logo-fit').value.split('x').map(Number);
+  const boxW = Math.min(fit[0], maxW) * scale / 100, boxH = Math.min(fit[1], maxH) * scale / 100;
+  const iw = img.naturalWidth || 300, ih = img.naturalHeight || 150;   // SVG ohne feste Größe
+  // Pixelbilder nie über ihre Originalgröße hinaus vergrößern (würde unscharf)
+  const f = Math.min(boxW / iw, boxH / ih, block._logoVector ? Infinity : 1);
+  const w = Math.max(1, Math.round(iw * f)), h = Math.max(1, Math.round(ih * f));
+  const id = logoScaled(img, iw, ih, w, h), d = id.data;
+  const mode = block.querySelector('.f-logo-color').value;
+  if (mode !== 'original') {
+    for (let i = 0; i < d.length; i += 4) {
+      const c = logoPixel(d[i], d[i + 1], d[i + 2], mode);
+      d[i] = c[0]; d[i + 1] = c[1]; d[i + 2] = c[2];
+    }
+  }
+  logoDrawPreview(block, id);
+  block._logoBin = logoMakeBin(id);
+  block.querySelector('.f-logo-upload-btn').disabled = false;
+  block.querySelector('.f-logo-upload-status').textContent =
+    'Neues Logo: ' + w + ' x ' + h + ' px, ' + (block._logoBin.length / 1024).toFixed(0) + ' KB - noch nicht hochgeladen.';
+}
+
+function logoUpload(buttonEl) {
+  const block = logoBlock(buttonEl);
+  if (!block._logoBin) return;
   const statusEl = block.querySelector('.f-logo-upload-status');
   const fileFieldEl = block.querySelector('.f-file');
-  statusEl.textContent = 'Wird hochgeladen und umgewandelt...';
+  statusEl.textContent = 'Wird hochgeladen...';
+  // Name der ausgewählten Bilddatei (Bereinigung auf erlaubte Zeichen hier
+  // UND serverseitig, siehe web_server.py::_safe_logo_basename())
+  const name = (block._logoName || 'logo1').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 32) || 'logo1';
+  fetch('/api/upload-logo-bin?name=' + encodeURIComponent(name), {
+    method: 'POST', headers: {'Content-Type': 'application/octet-stream'}, body: block._logoBin,
+  }).then(r => r.json()).then(res => {
+    if (res.ok) {
+      fileFieldEl.value = res.path;
+      statusEl.textContent = 'Hochgeladen: ' + res.path + ' (' + res.w + ' x ' + res.h + ' px) - "Alles speichern" nicht vergessen.';
+      block._logoBin = null;
+      buttonEl.disabled = true;
+      loadLogoList(block);
+    } else {
+      statusEl.textContent = 'Fehler: ' + (res.msg || 'unbekannt');
+    }
+  }).catch(() => { statusEl.textContent = 'Gerät nicht erreichbar.'; });
+}
 
-  const formData = new FormData();
-  formData.append('file', file);
-  // AUDIT-FIX (Nutzer-Meldung: beim Hochladen eines zweiten/neuen Bildes
-  // wurde der Name des Originalbilds ignoriert - stattdessen wurde immer
-  // der schon im Feld stehende alte Name weiterverwendet, z.B. der
-  // Default "logo1.bin" aus config.py DEFAULTS oder der Name/Pfad eines
-  // vorherigen Uploads - wodurch ungewollt eine andere, schon
-  // existierende .bin-Datei überschrieben und der eigentliche
-  // Bildname verworfen wurde). Jetzt wird immer der Name der GERADE
-  // ausgewählten Originaldatei verwendet (Endung durch ".bin" ersetzt,
-  // Bereinigung auf erlaubte Zeichen passiert serverseitig, siehe
-  // web_server.py::_safe_logo_basename()). Wer ein Logo im selben
-  // Kachel-Slot ERSETZEN will, ohne einen neuen Dateinamen in der
-  // Dashboard-Konfiguration eintragen zu müssen, kann die neue PNG-Datei
-  // einfach vorher lokal auf den gewünschten .bin-Namen (ohne Endung)
-  // umbenennen.
-  formData.append('filename', file.name.replace(/\.[^.]+$/, ''));
-
-  // Kein Content-Type-Header von Hand setzen - der Browser setzt bei
-  // FormData automatisch "multipart/form-data; boundary=..." korrekt,
-  // von Hand gesetzt würde die Boundary fehlen und der Server könnte
-  // nichts parsen.
-  fetch('/api/upload-logo', {method: 'POST', body: formData})
-    .then(r => r.json())
-    .then(res => {
-      if (res.ok) {
-        fileFieldEl.value = res.path;
-        statusEl.textContent = 'Hochgeladen: ' + res.path + ' - "Alles speichern" nicht vergessen.';
-        loadLogoList(block);
-      } else {
-        statusEl.textContent = 'Fehler: ' + (res.msg || 'unbekannt');
-      }
-    })
-    .catch(() => {
-      statusEl.textContent = 'Gerät nicht erreichbar.';
-    });
+function logoShowExisting(buttonEl, name) {
+  // Bereits hochgeladenes Logo (.bin) vom Tab5 laden und in der Vorschau zeigen
+  const block = logoBlock(buttonEl);
+  const statusEl = block.querySelector('.f-logo-upload-status');
+  fetch('/static/' + encodeURIComponent(name) + '?t=' + Date.now()).then(r => r.arrayBuffer()).then(buf => {
+    const u = new Uint8Array(buf);
+    const w = u[0] | (u[1] << 8), h = u[2] | (u[3] << 8), n = w * h;
+    if (!w || !h || u.length < 4 + n * 3) throw new Error('Format');
+    const id = new ImageData(w, h), d = id.data;
+    for (let i = 0; i < n; i++) {
+      const v = u[4 + i * 2] | (u[5 + i * 2] << 8);
+      d[i * 4] = ((v >> 11) & 31) * 255 / 31; d[i * 4 + 1] = ((v >> 5) & 63) * 255 / 63;
+      d[i * 4 + 2] = (v & 31) * 255 / 31; d[i * 4 + 3] = u[4 + n * 2 + i];
+    }
+    logoDrawPreview(block, id);
+    statusEl.textContent = 'Vorschau: ' + name + ' (' + w + ' x ' + h + ' px).';
+  }).catch(() => { statusEl.textContent = 'Vorschau von ' + name + ' nicht möglich.'; });
 }
 
 document.querySelectorAll('.f-logo-list').forEach(el => loadLogoList(el.closest('.widget-block')));

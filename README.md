@@ -201,7 +201,7 @@ These are upstream MicroPython/UIFlow2/hardware limitations, not bugs in this pr
 - **Fonts**: the firmware's LVGL fonts are ASCII only — umlauts are transliterated on the device (e.g. "LAERMPEGEL"). The web UI is not affected.
 - **Microphone and speaker** share the audio hardware and cannot be used at the same time; the quake alarm tone briefly stops the microphone, which restarts automatically afterwards.
 - **BMI270 accelerometer**: may occasionally return all-zero readings. Detected and reported, avoiding false "calm" data.
-- **No hardware PNG decoder**: custom logo images are converted via a pure-Python PNG decoder at upload time (bounded to guard against decompression-bomb payloads); very large or unusual PNGs may not convert cleanly.
+- **Logo images**: the browser reads the picture (PNG, JPG, WebP, SVG, ...), scales it to the tile and converts it to the display format (RGB565 + alpha) before uploading; the Tab5 only checks header and length and streams the data to a file. No image decoding on the device, any source size, transparency preserved, live preview in the editor.
 - **lv.chart redraws are expensive** on this LVGL port (software rendering, buffer reallocation on point-count changes). Chart widgets are kept small, use a fixed point count and staggered redraws. A former full-screen sensor dashboard was removed for this reason.
 
 ## License
