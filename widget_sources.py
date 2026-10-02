@@ -658,7 +658,11 @@ def fetch_calendar(widget_cfg):
 # ---------------------------------------------------------------------
 def fetch_climate_ext(widget_cfg):
     """widget_cfg braucht "base_url" (z.B. "http://192.168.1.30")."""
-    base_url = (widget_cfg.get("base_url") or "").rstrip("/")
+    # Adresse tolerant annehmen: "192.168.0.150", "http://192.168.0.150/" und
+    # versehentlich mitkopierte Pfade ("/api/status") funktionieren alle
+    base_url = _normalize_wled_base_url(widget_cfg.get("base_url"))
+    if base_url.endswith("/api/status"):
+        base_url = base_url[:-len("/api/status")]
     if not base_url:
         return {"ok": False, "msg": "Keine IP-Adresse konfiguriert"}
     try:

@@ -439,6 +439,11 @@ def _drop_obsolete_keys(cfg):
     """Nicht mehr benutzte Einstellungen entfernen (Messwerte nur noch im RAM,
     kein SD-Logging, keine Web-Grafik mehr) - idempotent."""
     cfg.pop("sd_logging", None)
+    # Sensor-Hub (NanoC6) ist stillgelegt - ein altes "enabled": true würde
+    # die externen Quellen (Adresse unter /sensors) lahmlegen
+    hub = cfg.get("sensor_hub")
+    if isinstance(hub, dict) and hub.get("enabled"):
+        hub["enabled"] = False
     # Diagramm-Widgets: Zeitraum max. 6 h (Länge des RAM-Verlaufs)
     for profile in (cfg.get("screens", {}) or {}).get("dashboards", []) or []:
         for w in profile.get("widgets", []) or []:

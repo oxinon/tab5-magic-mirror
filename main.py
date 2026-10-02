@@ -277,7 +277,11 @@ mic_source.skip_if = lambda: _alarm_playing
 # Balken im Lärmpegel-Widget) - sonst sparen wir die teuerste Rechnung.
 mic_source.bands_wanted = lambda: (dashboard_screen is not None
                                    and dashboard_screen.needs_mic_bands())
-HUB_ENABLED = bool(cfg.get("sensor_hub", {}).get("enabled"))
+# Der NanoC6-Sensor-Hub ist nicht mehr im Einsatz (und hat keine Web-UI mehr):
+# IMMER aus - auch wenn in einer älteren config.json noch "enabled": true
+# steht. Sonst würden Extern 1/2 im Hub gesucht statt unter ihrer Adresse
+# abgefragt und blieben ohne Messwerte.
+HUB_ENABLED = False
 HUB_MARKER = "hub"
 _noise_cfg = cfg.get("sensor_hub", {}).get("noise", {})
 try:
@@ -1617,10 +1621,14 @@ def _get_external_sensors_state():
         latest = hist.latest()
         name = src_cfg.get("name") or "Extern"
         if latest is None:
+            # Grund anzeigen statt nur "keine Daten": nicht aktiviert bzw. die
+            # Fehlermeldung des letzten Abrufs (z.B. "nicht erreichbar: ...")
             msg = "Noch keine Daten"
-            if HUB_ENABLED:
-                idx = external_sources_cfg.index(src_cfg)
-                msg = sensor_hub.STATE["sensors"][idx].get("msg") or msg
+            idx = external_sources_cfg.index(src_cfg)
+            if not src_cfg.get("enabled"):
+                msg = "Nicht aktiviert (Haken setzen, speichern, neu starten)"
+            elif idx < 2 and _ext_api[idx] and _ext_api[idx].get("msg"):
+                msg = _ext_api[idx]["msg"]
             out.append({"name": name, "ok": False, "msg": msg})
             continue
         values = latest[1]
