@@ -812,32 +812,83 @@ _DC_MONITOR_FIELDS = "level,status_text,headline,summary,health,summary_source,s
 
 
 def dc_monitor_url(widget_cfg):
-    """Vollständige Abruf-URL oder None (keine Adresse eingetragen)."""
+    """Vollständige Abruf-URL oder None (keine Adresse eingetragen).
+
+    Universell für alle KI-/Status-Backends (dc-monitor, room-monitor, ...):
+      - nur Adresse ("http://192.168.1.10:5036")  -> "<Adresse>/api/widget"
+        (mit ?ascii=1&fields=... - Backends, die das nicht kennen,
+        ignorieren die Parameter)
+      - Adresse MIT Pfad ("http://host:8080/api/raum/widget") -> genau diese
+        URL, unverändert."""
     base_url = _normalize_wled_base_url(widget_cfg.get("base_url"))
     if not base_url:
         return None
+    rest = base_url.split("://", 1)[-1]
+    if "/" in rest:
+        return base_url          # vollständige URL mit eigenem Pfad
     return "%s/api/widget?ascii=1&fields=%s" % (base_url, _DC_MONITOR_FIELDS)
 
 
+# Status-Wörter -> Level, falls ein Backend kein numerisches "level" liefert
+_STATUS_LEVELS = {
+    "ok": 0, "good": 0, "normal": 0, "green": 0, "gut": 0,
+    "watch": 1, "info": 1, "notice": 1, "hinweis": 1, "beobachten": 1,
+    "warn": 2, "warning": 2, "degraded": 2, "serious": 2, "warnung": 2, "yellow": 2, "orange": 2,
+    "crit": 3, "critical": 3, "alarm": 3, "error": 3, "down": 3, "kritisch": 3, "red": 3,
+}
+_LEVEL_TEXTS = ("OK", "Hinweis", "Warnung", "Kritisch")
+
+
+def _first_text(*values):
+    for v in values:
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
+
+
 def parse_dc_monitor(data):
-    """Antwort von /api/widget -> Anzeige-dict (gemeinsam für den Abruf im
-    Hintergrund-Thread und den direkten Abruf im Access-Point-Modus)."""
+    """Antwort eines KI-/Status-Backends -> Anzeige-dict (gemeinsam für den
+    Abruf im Hintergrund-Thread und den direkten Abruf im Access-Point-Modus).
+
+    Bewusst tolerant, damit verschiedene Backends ohne Anpassung
+    funktionieren (bekannt: "dc-monitor.widget/1", "room-monitor.widget/1").
+    Erwartet werden nur diese Kernfelder - alles andere wird ignoriert:
+      level        0-3 (0 OK, 1 Hinweis, 2 Warnung, 3 Kritisch) - ersatzweise
+                   wird "status" ("ok"/"watch"/"warn"/"critical" ...) ausgewertet
+      status_text  kurzer Statustext (sonst aus level abgeleitet)
+      health       0-100 (optional; auch "score")
+      headline     Überschrift (auch "title" oder advice.title)
+      summary      Fließtext (auch "text"/"message" oder advice.text)"""
     if not isinstance(data, dict):
         return {"ok": False, "msg": "Unerwartetes Antwortformat"}
+    advice = data.get("advice") if isinstance(data.get("advice"), dict) else {}
+    level = None
     try:
-        level = int(data.get("level") or 0)
+        if data.get("level") is not None:
+            level = int(data.get("level"))
     except (TypeError, ValueError):
-        level = 0
+        level = None
+    if level is None:
+        level = _STATUS_LEVELS.get(str(data.get("status") or "").strip().lower(), 0)
+    level = max(0, min(3, level))
+    headline = _first_text(data.get("headline"), data.get("title"), advice.get("title"))
+    summary = _first_text(data.get("summary"), data.get("text"), data.get("message"), advice.get("text"))
+    if not headline and not summary and data.get("level") is None and not data.get("status"):
+        return {"ok": False, "msg": "Antwort ohne level/status/headline/summary"}
+    health = data.get("health")
+    if health is None:
+        health = data.get("score")
     return {
         "ok": True,
-        "level": max(0, min(3, level)),
-        "status_text": to_ascii(data.get("status_text") or ""),
-        "headline": to_ascii(data.get("headline") or ""),
-        "summary": to_ascii(data.get("summary") or ""),
-        "health": data.get("health"),
+        "level": level,
+        "status_text": to_ascii(_first_text(data.get("status_text"), data.get("level_text")) or _LEVEL_TEXTS[level]),
+        "headline": to_ascii(headline),
+        "summary": to_ascii(summary),
+        "health": health,
         "summary_source": data.get("summary_source"),
         "summary_age_s": data.get("summary_age_s"),
-        "rack": to_ascii(data.get("rack") or ""),
+        "rack": to_ascii(_first_text(data.get("rack"), data.get("name"))),
+        "schema": data.get("schema"),
     }
 
 
@@ -849,7 +900,7 @@ def fetch_dc_monitor(widget_cfg):
     try:
         return parse_dc_monitor(_get_json(url, timeout=8))
     except Exception as e:
-        return {"ok": False, "msg": "DC-Monitor nicht erreichbar: %s" % e}
+        return {"ok": False, "msg": "KI-Server nicht erreichbar: %s" % e}
 
 
 def fetch_server_status(widget_cfg):

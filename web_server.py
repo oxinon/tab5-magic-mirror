@@ -1237,17 +1237,21 @@ def _widget_details_html(w):
         default_title = "KI-WIDGET" if wtype == "dc_monitor" else "KI-STATUS"
         return (
             '<details class="widget-details" open>'
-            '<summary>Titel &amp; Adresse des KI-Servers (dc-monitor)</summary>'
+            '<summary>Titel &amp; Adresse des KI-Servers</summary>'
             '<div class="row">'
             '<div><label>Titel der Kachel</label>'
             '<input type="text" class="f-title" value="%s" maxlength="24" placeholder="%s"></div>'
-            '<div><label>IP-Adresse / Basis-URL (inkl. Port)</label>'
+            '<div><label>Adresse (inkl. Port) oder vollständige URL</label>'
             '<input type="text" class="f-base-url" value="%s" placeholder="http://192.168.1.10:5036"></div>'
             '</div>'
-            '<div class="hint">Titel leer lassen = „%s“. Der Name gilt nur für dieses Dashboard - auf einem anderen '
-            'Dashboard kannst du dieselbe oder eine andere dc-monitor-Instanz mit eigenem Namen anzeigen. '
-            'Fragt alle 20s "&lt;Adresse&gt;/api/widget" ab und zeigt Status, Health, Headline und die '
-            'KI-/Regel-Kurzfassung (Text-Widget, bis 2x2) bzw. Level-Farbe, Status und Health (Ampel-Widget).</div>'
+            '<div class="hint">Titel leer lassen = „%s“. Der Name gilt nur für dieses Dashboard - jedes KI-Widget '
+            'kann ein anderes Backend zeigen (z.B. dc-monitor, room-monitor). Nur Adresse eingetragen: abgefragt '
+            'wird alle 20s "&lt;Adresse&gt;/api/widget". Liegt die Schnittstelle woanders, die vollständige URL '
+            'eintragen (z.B. http://192.168.1.20:8080/api/raum/widget). Erwartet wird JSON mit <code>level</code> '
+            '(0 OK, 1 Hinweis, 2 Warnung, 3 Kritisch) oder <code>status</code>, dazu <code>status_text</code>, '
+            '<code>headline</code>, <code>summary</code> und optional <code>health</code> - weitere Felder werden '
+            'ignoriert. Text-Widget (bis 2x2): Status, Health, Überschrift und Kurzfassung; Ampel-Widget: '
+            'Level-Farbe, Status und Health.</div>'
             '</details>'
         ) % (_esc(w.get("title", "")), default_title, _esc(w.get("base_url", "")), default_title)
 
@@ -2030,7 +2034,7 @@ SYSTEM_BODY = """
   </div>
   <h3>Eigener Access Point (Direktverbindung)</h3>
   <div class="hint">Das Tab5 öffnet ein eigenes WLAN (Adresse 192.168.4.1), in das sich andere Geräte
-  direkt einbuchen können - z.B. ein PC mit dem KI-Server (dc-monitor), dessen Widgets dann auch ohne
+  direkt einbuchen können - z.B. ein PC mit einem KI-Server (dc-monitor, room-monitor), dessen Widgets dann auch ohne
   Heimnetz laden (im Widget die IP des PCs im Access Point eintragen, meist 192.168.4.2).
   "Nur mit LAN": Heimnetz über das LAN-Kabel, WLAN nur als Access Point (empfohlen).
   "Zusätzlich zum Heim-WLAN": beides gleichzeitig über den WLAN-Chip - experimentell, der Kanal
