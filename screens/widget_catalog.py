@@ -2595,7 +2595,7 @@ class WidgetCatalogScreen:
             decimals = min(max(int(cfg.get("decimals", 1)), 0), 3)
         except (ValueError, TypeError):
             decimals = 1
-        text = "%.*f" % (decimals, value)
+        text = ("%%.%df" % decimals) % value
         if parts.get("small_text") and len(text) > 4:
             label.set_style_text_font(lv.font_montserrat_24, 0)
         label.set_text(text)
