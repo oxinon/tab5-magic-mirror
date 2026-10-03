@@ -63,6 +63,9 @@ CARD_TITLE_KEYS = {
     "air_quality": "card.air_quality",
     "air_quality_ext1": "card.air_quality_ext1",
     "air_quality_ext2": "card.air_quality_ext2",
+    "air_quality_ext3": "card.air_quality_ext3",
+    "air_quality_ext4": "card.air_quality_ext4",
+    "air_quality_ext5": "card.air_quality_ext5",
     "acoustic": "card.acoustic",
     "equalizer": "card.equalizer",
     "acceleration": "card.acceleration",
@@ -174,7 +177,7 @@ class DashboardScreen(WidgetCatalogScreen):
     # _chart_history_rows()); diese Kachel liest nur den jüngsten Eintrag
     # daraus (siehe _refresh_local_sensors() unten).
     def _build_air_quality_ext(self, card, cfg, idx):
-        title_key = "air_quality_ext1" if idx == 0 else "air_quality_ext2"
+        title_key = "air_quality_ext%d" % (idx + 1)
         card.add_title(cfg.get("title") or STRINGS[CARD_TITLE_KEYS[title_key]],
                         font=lv.font_montserrat_24, color=COLORS["accent"])
         light = AirQualityLight(card.content_parent(), diameter=58)
@@ -190,6 +193,15 @@ class DashboardScreen(WidgetCatalogScreen):
 
     def _build_air_quality_ext2(self, card, cfg):
         self._build_air_quality_ext(card, cfg, 1)
+
+    def _build_air_quality_ext3(self, card, cfg):
+        self._build_air_quality_ext(card, cfg, 2)
+
+    def _build_air_quality_ext4(self, card, cfg):
+        self._build_air_quality_ext(card, cfg, 3)
+
+    def _build_air_quality_ext5(self, card, cfg):
+        self._build_air_quality_ext(card, cfg, 4)
 
     # ---- Akustik (Schallpegel-Ampel) ----
     def _build_acoustic(self, card, cfg):

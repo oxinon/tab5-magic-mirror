@@ -1,6 +1,6 @@
 # Architektur
 
-Diese Datei erklärt, **wie** das Tab5-Magic-Mirror-Projekt intern funktioniert:
+Diese Datei erklärt, **wie** das tab5-dash-Projekt intern funktioniert:
 welche Datei wofür zuständig ist, wie Daten vom Sensor bis auf den Bildschirm
 bzw. in den Browser fließen, welche Threads/Tasks es gibt und warum manche
 Entscheidungen so getroffen wurden, wie sie getroffen wurden. Sie richtet sich

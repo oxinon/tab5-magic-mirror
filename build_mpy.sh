@@ -1,5 +1,5 @@
 #!/bin/sh
-# Tab5 Magic Mirror - Module vorkompilieren (.py -> .mpy) und aufs Geraet laden.
+# tab5-dash - Module vorkompilieren (.py -> .mpy) und aufs Geraet laden.
 #
 # WARUM: MicroPython uebersetzt jede .py-Datei bei JEDEM Boot neu in Bytecode. Beim
 # Tab5 sind das ~8 s (Boot-Log: 5,1 s Basis-Module + 1,2 s Sensoren + 1,9 s Screens).

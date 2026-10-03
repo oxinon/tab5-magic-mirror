@@ -1,6 +1,6 @@
 """
 Eigenstaendiger Akku-Diagnose-Test fuer die Tab5 - laeuft UNABHAENGIG vom
-restlichen Tab5-MagicMirror-Projekt (gleiches Prinzip wie diagnose_mic.py).
+restlichen tab5-dash-Projekt (gleiches Prinzip wie diagnose_mic.py).
 
 Hintergrund: main.py::status_bar_task() zeigt aktuell fest "100%" (TODO,
 nie an echte Werte angebunden). Laut M5Stack-Doku ("Tab5 Power"):

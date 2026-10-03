@@ -1,6 +1,6 @@
 """
 Eigenständiger Mikrofon-Diagnose-Test für die Tab5 - läuft UNABHÄNGIG vom
-restlichen Tab5-MagicMirror-Projekt.
+restlichen tab5-dash-Projekt.
 
 VERSION 3 - nach ZWEI harten Abstürzen überarbeitet:
   - V1: M5.Mic.isRecording() VOR begin() -> Absturz.

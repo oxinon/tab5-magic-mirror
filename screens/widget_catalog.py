@@ -213,14 +213,14 @@ SPAN_LIMITS = {"news": 4, "compliments": 4, "quote": 4, "clock": 2, "todo": 2, "
                # automatisch MEHR Container gleichzeitig, nur mehr Platz pro
                # Zeile/insgesamt.
                "bar_chart": 2, "line_chart": 2, "wled_light": 2, "server_status": 2,
-               "noise_level": 2, "dc_monitor": 2}
+               "noise_level": 2, "dc_monitor": 2, "gauge": 2}
 # Analoge Begrenzung für row_span (Nutzerwunsch: Notiz-Widget soll auch
 # nach unten 2 Kacheln nutzen dürfen) - eigenständig von SPAN_LIMITS
 # (Spalten), da beide Richtungen unabhängig sinnvoll sein können. Andere
 # Typen bleiben bei der Standardhöhe von 1 Zeile (kein Eintrag hier =
 # Limit 1, siehe _build_widget()).
 ROW_SPAN_LIMITS = {"todo": 2, "bar_chart": 2, "line_chart": 2, "wled_light": 2, "server_status": 2,
-                    "pressure_diff": 2, "noise_level": 2, "dc_monitor": 2}
+                    "pressure_diff": 2, "noise_level": 2, "dc_monitor": 2, "gauge": 2}
 
 # ---------------------------------------------------------------------------
 # Diagramm-Widgets (Balken-/Liniendiagramm, Nutzerwunsch) - konfigurierbar
@@ -313,6 +313,75 @@ def _todo_rows_for_span(row_span):
         if span <= row_span:
             best = TODO_ROWS_BY_SPAN[span]
     return max(1, best)
+
+
+# ---------------------------------------------------------------------------
+# Gauge-Widget (siehe _build_gauge()) - Messgroessen wie bei den Diagrammen
+# plus der Druck in bar vom 4-20-mA-Messgeraet (in Vorbereitung).
+# ---------------------------------------------------------------------------
+GAUGE_REFRESH_S = 2
+GAUGE_MAX_AGE_S = 120    # aeltere Messwerte gelten als "kein Wert"
+GAUGE_METRICS = {
+    "pressure_bar": {"unit": "bar"},
+    "temp_c": {"unit": "°C"},
+    "humidity": {"unit": "%"},
+    "pressure_hpa": {"unit": "hPa"},
+    "iaq_score": {"unit": ""},
+}
+# Farben kommen aus dem Farbschema (theme.COLORS, hell/dunkel) - dieselben
+# wie bei den Ampel-Kacheln: gruen = "up", gelb = "amber", rot = "red".
+# Blau gibt es im Schema nicht, daher ein eigenes Paar fuer dunkel/hell.
+GAUGE_COLOR_KEYS = {"green": "up", "yellow": "amber", "amber": "amber", "red": "red"}
+GAUGE_BLUE = {"dark": "#5a9be0", "light": "#2f6fb5"}
+
+
+def _gauge_color(name, default="red"):
+    if name == "blue":
+        dark = COLORS.get("bg", "#000000").lower() in ("#000000", "#000")
+        return GAUGE_BLUE["dark" if dark else "light"]
+    return COLORS[GAUGE_COLOR_KEYS.get(name, GAUGE_COLOR_KEYS[default])]
+
+
+def _gauge_float(v, default):
+    try:
+        return float(v)
+    except (ValueError, TypeError):
+        return default
+
+
+def _gauge_limits(cfg):
+    """(Skala von, Skala bis, gelb ab, gruen ab, gruen bis, gelb bis) -
+    immer gueltig und aufsteigend, auch bei vertauschten oder fehlenden
+    Eingaben. Ohne Gelb-Grenzen faellt der gelbe Bereich weg."""
+    lo = _gauge_float(cfg.get("scale_min"), 0.0)
+    hi = _gauge_float(cfg.get("scale_max"), 35.0)
+    if hi < lo:
+        lo, hi = hi, lo
+    if hi - lo < 1e-6:
+        hi = lo + 1.0
+    g0 = _gauge_float(cfg.get("green_min"), lo)
+    g1 = _gauge_float(cfg.get("green_max"), hi)
+    if g1 < g0:
+        g0, g1 = g1, g0
+    g0 = min(max(g0, lo), hi)
+    g1 = min(max(g1, lo), hi)
+    y0 = min(max(_gauge_float(cfg.get("yellow_min"), g0), lo), g0)
+    y1 = max(min(_gauge_float(cfg.get("yellow_max"), g1), hi), g1)
+    return lo, hi, y0, g0, g1, y1
+
+
+def _gauge_zones(cfg):
+    """Liste (von, bis, Farbe) ueber die ganze Skala."""
+    lo, hi, y0, g0, g1, y1 = _gauge_limits(cfg)
+    return [(lo, y0, _gauge_color(cfg.get("low_color"), "red")),
+            (y0, g0, _gauge_color("yellow")),
+            (g0, g1, _gauge_color("green")),
+            (g1, y1, _gauge_color("yellow")),
+            (y1, hi, _gauge_color(cfg.get("high_color"), "red"))]
+
+
+def _gauge_num(v):
+    return ("%d" % v) if v == int(v) else ("%.2f" % v).rstrip("0")
 
 
 def _hex(color_hex):
@@ -2386,6 +2455,156 @@ class WidgetCatalogScreen:
             self._start_rotation_timer(widget_id, period_s,
                                         lambda: repaint_fn(widget_id))
 
+    # ---- Gauge (Zeigerinstrument, Nutzerwunsch) - gleiche Einrichtung wie
+    # die Diagramme (Sensor + Messgroesse, frei benennbar, beliebig oft),
+    # dazu Skala (von/bis) und Ampel-Bereich: zwischen "gruen ab" und
+    # "gruen bis" gruen, darunter/darueber je eine waehlbare Farbe.
+    # Liest nur den juengsten Wert aus dem RAM-Verlauf, kein eigener Abruf.
+    def _build_gauge(self, card, cfg):
+        metric = cfg.get("metric", "pressure_bar")
+        card.add_title(cfg.get("title") or self._chart_default_title(cfg),
+                        font=lv.font_montserrat_24, color=COLORS["accent"])
+        widget_id = cfg["id"]
+        if not _HAS_LVGL:
+            return
+        lo, hi = _gauge_limits(cfg)[:2]
+        unit = GAUGE_METRICS.get(metric, GAUGE_METRICS["pressure_bar"])["unit"]
+        arc = value_label = None
+        try:
+            body_w = max(card.w - 2 * card.padding, 10)
+            body_h = max(card.h - HEADER_HEIGHT - HEADER_GAP - 2 * card.padding, 10)
+            # 270-Grad-Bogen: braucht nur ca. 86 % seines Durchmessers an Hoehe
+            dia = int(min(body_w, body_h / 0.86))
+            box_h = int(dia * 0.86)
+            zone_w = max(5, dia // 30)
+            val_w = max(12, dia // 11)
+
+            box = lv.obj(card.content_parent())
+            box.set_size(dia, box_h)
+            box.set_style_bg_opa(0, 0)
+            box.set_style_border_width(0, 0)
+            box.set_style_pad_all(0, 0)
+            box.remove_flag(lv.obj.FLAG.SCROLLABLE)
+
+            def _arc(size, width, start_deg, end_deg, color, y_off):
+                a = lv.arc(box)
+                a.set_size(size, size)
+                a.align(lv.ALIGN.TOP_MID, 0, y_off)
+                a.set_bg_angles(int(start_deg) % 360, int(end_deg) % 360)
+                a.remove_style(None, lv.PART.KNOB)
+                a.remove_flag(lv.obj.FLAG.CLICKABLE)
+                a.set_style_arc_width(width, lv.PART.MAIN)
+                a.set_style_arc_color(_hex(color), lv.PART.MAIN)
+                a.set_style_arc_rounded(False, lv.PART.MAIN)
+                a.set_style_arc_width(width, lv.PART.INDICATOR)
+                a.set_style_arc_rounded(False, lv.PART.INDICATOR)
+                return a
+
+            # Aussen: schmale Farbmarkierung der drei Bereiche
+            span = float(hi - lo)
+            for z0, z1, color in _gauge_zones(cfg):
+                a_f = (z0 - lo) / span
+                b_f = (z1 - lo) / span
+                if b_f - a_f < 0.004:
+                    continue
+                z = _arc(dia, zone_w, 135 + 270 * a_f, 135 + 270 * b_f, color, 0)
+                z.set_style_arc_opa(0, lv.PART.INDICATOR)
+
+            # Innen: breiter Bogen mit dem aktuellen Wert
+            inner = dia - 2 * (zone_w + 3)
+            arc = _arc(inner, val_w, 135, 45, COLORS["fg_faint"], zone_w + 3)
+            arc.set_range(0, 1000)
+            arc.set_value(0)
+
+            value_label = lv.label(box)
+            value_label.set_text("--")
+            value_label.set_style_text_color(_hex(COLORS["fg"]), 0)
+            value_label.set_style_text_font(lv.font_montserrat_48, 0)
+            value_label.align(lv.ALIGN.TOP_MID, 0, dia // 2 - 28)
+
+            scale_label = lv.label(box)
+            scale_label.set_text(to_ascii("%s - %s %s" % (_gauge_num(lo), _gauge_num(hi), unit)))
+            scale_label.set_style_text_color(_hex(COLORS["fg_faint"]), 0)
+            scale_label.set_style_text_font(lv.font_montserrat_24 if dia >= 240 else lv.font_montserrat_16, 0)
+            scale_label.align(lv.ALIGN.BOTTOM_MID, 0, 0)
+            small_text = (inner - 2 * val_w) < 150
+        except Exception as e:
+            print("_build_gauge: Aufbau fehlgeschlagen (%s):" % widget_id, e)
+            arc = None
+            small_text = False
+            value_label = card.add_label("--", font=lv.font_montserrat_48, color=COLORS["fg"])
+
+        self._parts[widget_id] = {"kind": "gauge", "cfg": cfg, "arc": arc, "value": value_label,
+                                  "small_text": small_text, "last": "init"}
+        self._repaint_gauge(widget_id)
+        self._start_rotation_timer(widget_id, GAUGE_REFRESH_S, lambda: self._repaint_gauge(widget_id))
+
+    def _gauge_latest(self, cfg):
+        """Juengster Messwert der gewaehlten Quelle oder None (nicht
+        eingerichtet, noch keine Messung oder aelter als GAUGE_MAX_AGE_S)."""
+        source = cfg.get("sensor", "ext1")
+        metric = cfg.get("metric", "pressure_bar")
+        if source == "internal":
+            hist = self.history
+        else:
+            try:
+                idx = int(source[3:]) - 1
+            except (ValueError, TypeError):
+                idx = 0
+            if idx >= len(self.external_histories):
+                return None
+            src_cfg = self.external_sources_cfg[idx] if idx < len(self.external_sources_cfg) else {}
+            if not (src_cfg.get("base_url") and src_cfg.get("enabled")):
+                return None
+            hist = self.external_histories[idx]
+        latest = hist.latest() if hist is not None else None
+        if not latest or time.time() - latest[0] > GAUGE_MAX_AGE_S:
+            return None
+        return latest[1].get(metric)
+
+    def _repaint_gauge(self, widget_id):
+        parts = self._parts.get(widget_id)
+        if not parts:
+            return
+        cfg = parts["cfg"]
+        value = self._gauge_latest(cfg)
+        if value == parts["last"]:
+            return
+        parts["last"] = value
+        label = parts["value"]
+        arc = parts["arc"]
+        if value is None:
+            label.set_text("--")
+            if arc is not None:
+                arc.set_value(0)
+            return
+        lo, hi, y0, g0, g1, y1 = _gauge_limits(cfg)
+        zones = _gauge_zones(cfg)
+        # Die Grenzen selbst zaehlen zum gruenen bzw. gelben Bereich
+        if value < y0:
+            color = zones[0][2]
+        elif value < g0:
+            color = zones[1][2]
+        elif value <= g1:
+            color = zones[2][2]
+        elif value <= y1:
+            color = zones[3][2]
+        else:
+            color = zones[4][2]
+        try:
+            decimals = min(max(int(cfg.get("decimals", 1)), 0), 3)
+        except (ValueError, TypeError):
+            decimals = 1
+        text = "%.*f" % (decimals, value)
+        if parts.get("small_text") and len(text) > 4:
+            label.set_style_text_font(lv.font_montserrat_24, 0)
+        label.set_text(text)
+        label.set_style_text_color(_hex(color), 0)
+        if arc is not None:
+            frac = (value - lo) / float(hi - lo)
+            arc.set_value(int(1000 * min(max(frac, 0.0), 1.0)))
+            arc.set_style_arc_color(_hex(color), lv.PART.INDICATOR)
+
     def _chart_history_rows(self, cfg):
         """Liefert (ts, values-dict)-Zeilen aus dem passenden In-RAM-
         Ringpuffer für den gewählten Zeitraum - dasselbe Prinzip wie
@@ -2413,7 +2632,10 @@ class WidgetCatalogScreen:
                     buf = [r for r in self.history_long._buf
                            if fine_start is None or r[0] < fine_start] + list(buf)
         else:
-            idx = 0 if source == "ext1" else 1
+            try:
+                idx = int(source[3:]) - 1   # "ext1".."ext5"
+            except (ValueError, TypeError):
+                idx = 0
             if idx >= len(self.external_histories):
                 return []
             src_cfg = self.external_sources_cfg[idx] if idx < len(self.external_sources_cfg) else {}
@@ -2728,7 +2950,7 @@ class WidgetCatalogScreen:
         due = []
         for widget_id, parts in self._parts.items():
             kind = parts["kind"]
-            if kind in ("clock", "todo", "pc_status", "logo", "bar_chart", "line_chart", "pressure_diff"):
+            if kind in ("clock", "todo", "pc_status", "logo", "bar_chart", "line_chart", "pressure_diff", "gauge"):
                 # clock/todo/logo: ticken selbst bzw. sind rein statisch.
                 # pc_status: läuft über einen eigenen, entkoppelten 3s-Task
                 # (siehe update_pc_status() unten/main.py::pc_status_task()),

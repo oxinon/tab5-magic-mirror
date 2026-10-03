@@ -288,6 +288,7 @@ STATIC_DIR = "/flash/static"
 STATIC_CONTENT_TYPES = {
     ".js": "application/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
+    ".png": "image/png",
 }
 
 get_state = None
@@ -398,6 +399,9 @@ DASHBOARD_WIDGET_LABELS = {
     "air_quality": "Luftqualitäts-Ampel (lokaler BME688)",
     "air_quality_ext1": "Luftqualitäts-Ampel (Extern 1 BME688)",
     "air_quality_ext2": "Luftqualitäts-Ampel (Extern 2 BME688)",
+    "air_quality_ext3": "Luftqualitäts-Ampel (Extern 3 BME688)",
+    "air_quality_ext4": "Luftqualitäts-Ampel (Extern 4 BME688)",
+    "air_quality_ext5": "Luftqualitäts-Ampel (Extern 5 BME688)",
     "acoustic": "Akustik-Ampel",
     "equalizer": "Mikrofon-Equalizer",
     "noise_level": "Lärmpegel (dB + Frequenzbalken)",
@@ -413,7 +417,7 @@ DASHBOARD_WIDGET_LABELS = {
     "logo": "Logo (eigenes Bild)",
     "env_sensor_mirror": "Umweltstation (Zusammenfassung)",
     "relay_pair": "Atom-Relais-Paar (Licht/Steckdose o.ä.)",
-    "bar_chart": "Balkendiagramm", "line_chart": "Liniendiagramm",
+    "bar_chart": "Balkendiagramm", "line_chart": "Liniendiagramm", "gauge": "Gauge",
     "wled_light": "WLED-Lichtsteuerung (alle Geräte synchron)",
     "pressure_diff": "Differenzdruck (Extern 1 vs. Extern 2)",
 }
@@ -422,12 +426,12 @@ DASHBOARD_WIDGET_LABELS = {
 # nicht von einem lvgl-nahen Modul abhängt.
 DASHBOARD_SPAN_LIMITS = {"news": 4, "compliments": 4, "quote": 4, "clock": 2, "todo": 2, "logo": 2,
                           "bar_chart": 2, "line_chart": 2, "wled_light": 2, "server_status": 2,
-                          "pressure_diff": 2, "noise_level": 2, "dc_monitor": 2}
+                          "pressure_diff": 2, "noise_level": 2, "dc_monitor": 2, "gauge": 2}
 # Analoge Begrenzung für row_span (Nutzerwunsch: Notiz-Widget soll auch
 # nach unten 2 Kacheln nutzen dürfen) - siehe screens/widget_catalog.py::
 # ROW_SPAN_LIMITS für dieselbe Begrenzung auf der Geräte-Seite.
 DASHBOARD_ROW_SPAN_LIMITS = {"todo": 2, "bar_chart": 2, "line_chart": 2, "wled_light": 2, "server_status": 2,
-                              "pressure_diff": 2, "noise_level": 2, "dc_monitor": 2}
+                              "pressure_diff": 2, "noise_level": 2, "dc_monitor": 2, "gauge": 2}
 HA_TYPE_LABELS = {"ha_entity": "Anzeige (Sensor)", "ha_switch": "Schalter (Home Assistant)"}
 # "pressure_diff" ist bewusst NICHT hier drin (siehe CHART_TYPE_LABELS-
 # Nutzung unten in _widget_details_html()) - es hat einen festen Aufbau
@@ -441,7 +445,13 @@ CHART_METRIC_LABELS = {
     "temp_c": "Temperatur", "humidity": "Luftfeuchtigkeit",
     "pressure_hpa": "Luftdruck", "iaq_score": "Gas- bzw. Luftqualität",
 }
-CHART_SENSOR_LABELS = {"internal": "Intern", "ext1": "Extern 1", "ext2": "Extern 2"}
+GAUGE_METRIC_LABELS = {
+    "pressure_bar": "Druck (bar)", "temp_c": "Temperatur", "humidity": "Luftfeuchtigkeit",
+    "pressure_hpa": "Luftdruck (hPa)", "iaq_score": "Gas- bzw. Luftqualität",
+}
+GAUGE_COLOR_LABELS = {"blue": "Blau", "red": "Rot", "yellow": "Amber", "green": "Grün"}
+CHART_SENSOR_LABELS = {"internal": "Intern", "ext1": "Extern 1", "ext2": "Extern 2",
+                       "ext3": "Extern 3", "ext4": "Extern 4", "ext5": "Extern 5"}
 CHART_RANGE_OPTIONS = [
     (600, "10 Minuten"), (1800, "30 Minuten"), (3600, "1 Stunde"),
     (7200, "2 Stunden"), (14400, "4 Stunden"), (21600, "6 Stunden"),
@@ -660,6 +670,8 @@ def _position_grid_html(cols, rows, selected):
 # (Start/Dashboard/System) statt nur einem Zurück-Pfeil, seit es keine
 # Index-Liste mit vielen einzelnen Dashboard-Seiten mehr gibt.
 # ---------------------------------------------------------------------------
+MAX_EXTERNAL = 5   # externe Messgeräte, wie main.py::MAX_EXTERNAL
+
 PAGE_SHELL = """<!DOCTYPE html>
 <html lang="de">
 <head>
@@ -667,7 +679,7 @@ PAGE_SHELL = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__TITLE__</title>
 __CHART_JS_TAG__
-<link rel="stylesheet" href="/static/style.css?v=5">
+<link rel="stylesheet" href="/static/style.css?v=6">
 </head>
 <body>
 <div class="wrap">
@@ -676,6 +688,7 @@ __CHART_JS_TAG__
     <div class="mark" aria-hidden="true">T5</div>
     <div><h1>__HEADING__</h1><div class="sub">M5Stack Tab5 &middot; Web-UI</div></div>
   </div>
+  <img class="logo" src="/static/logo.png" alt="">
   <div class="pills">
     <span id="hdr-wifi" class="pill"><i>&middot;</i>WLAN</span>
     <span id="hdr-load" class="pill"><i>&middot;</i>Auslastung</span>
@@ -873,7 +886,7 @@ def _build_sensors_body(cfg):
     iaq_mode = cfg.get("iaq", {}).get("baseline_mode", "fixed")
     offsets = rs.get("offsets", {})
     hub_on = bool(cfg.get("sensor_hub", {}).get("enabled"))
-    external_sources = [s for s in rs.get("external_sources", [])[:2] if s.get("base_url") or hub_on]
+    external_sources = [s for s in rs.get("external_sources", [])[:MAX_EXTERNAL] if s.get("base_url") or hub_on]
 
     mode_options = "".join(_option(m, mode, label) for m, label in MODE_LABELS.items())
     iaq_mode_options = "".join(_option(m, iaq_mode, label) for m, label in IAQ_MODE_LABELS.items())
@@ -894,8 +907,8 @@ def _build_sensors_body(cfg):
     # als external_sources oben (das ist nur die GEFILTERTE Liste für die
     # Live-Werte-Anzeige) werden hier auch leere/deaktivierte Slots
     # gebraucht, damit das Formular immer genau 2 Zeilen zeigt.
-    raw_sources = (rs.get("external_sources") or [])[:2]
-    while len(raw_sources) < 2:
+    raw_sources = list(rs.get("external_sources") or [])[:MAX_EXTERNAL]
+    while len(raw_sources) < MAX_EXTERNAL:
         raw_sources.append({})
     ext_fields = {}
     for i, s in enumerate(raw_sources, start=1):
@@ -965,10 +978,11 @@ SENSORS_BODY = """
 </div>
 
 <div class="card">
-  <h2>Externe Sensor-Quellen (bis zu 2)</h2>
-  <div class="hint">Bis zu zwei weitere BME688-Geräte (gleiche API wie das
-  "climate_ext"-Dashboard-Widget) - erscheinen oben bei den Live-Werten und
-  sind als Sensor "Extern 1"/"Extern 2" in den Diagramm-Widgets und den
+  <h2>Externe Sensor-Quellen (bis zu 5)</h2>
+  <div class="hint">Bis zu fünf Messgeräte (NanoC6, Atom). Das Tab5 liest nur die
+  aktuellen Werte über <code>/api/status</code> - es quittiert nichts, der
+  Abruf durch den Core2-SensorHub bleibt davon unberührt. Die Geräte erscheinen oben bei den Live-Werten und
+  sind als Sensor "Extern 1" bis "Extern 5" in den Diagramm-Widgets und den
   Luftqualitäts-Kacheln wählbar. WICHTIG: wirkt erst nach einem Neustart des Geräts
   (Button unten auf der <a href="/system">/system</a>-Seite) -
   anders als die übrigen Einstellungen auf dieser Seite wird diese Liste
@@ -987,6 +1001,27 @@ SENSORS_BODY = """
       <label>Extern 2 - Adresse (z.B. http://192.168.1.31)</label>
       <input type="text" id="ext2-base-url" value="__EXT2_BASE_URL__">
       <label class="layout-checkbox"><input type="checkbox" id="ext2-enabled" __EXT2_ENABLED_CHECKED__>Aktiviert</label>
+    </div>
+    <div>
+      <label>Extern 3 - Name</label>
+      <input type="text" id="ext3-name" value="__EXT3_NAME__">
+      <label>Extern 3 - Adresse (z.B. http://192.168.1.32)</label>
+      <input type="text" id="ext3-base-url" value="__EXT3_BASE_URL__">
+      <label class="layout-checkbox"><input type="checkbox" id="ext3-enabled" __EXT3_ENABLED_CHECKED__>Aktiviert</label>
+    </div>
+    <div>
+      <label>Extern 4 - Name</label>
+      <input type="text" id="ext4-name" value="__EXT4_NAME__">
+      <label>Extern 4 - Adresse (z.B. http://192.168.1.33)</label>
+      <input type="text" id="ext4-base-url" value="__EXT4_BASE_URL__">
+      <label class="layout-checkbox"><input type="checkbox" id="ext4-enabled" __EXT4_ENABLED_CHECKED__>Aktiviert</label>
+    </div>
+    <div>
+      <label>Extern 5 - Name</label>
+      <input type="text" id="ext5-name" value="__EXT5_NAME__">
+      <label>Extern 5 - Adresse (z.B. http://192.168.1.34)</label>
+      <input type="text" id="ext5-base-url" value="__EXT5_BASE_URL__">
+      <label class="layout-checkbox"><input type="checkbox" id="ext5-enabled" __EXT5_ENABLED_CHECKED__>Aktiviert</label>
     </div>
   </div>
   <button onclick="saveExternalSources()">Speichern</button>
@@ -1047,7 +1082,7 @@ SENSORS_BODY = """
 <script>
 window.PAGE_DATA = {externalSources: __EXTERNAL_SOURCES_JSON__};
 </script>
-<script src="/static/sensors.js?v=7"></script>
+<script src="/static/sensors.js?v=8"></script>
 """
 
 
@@ -1278,6 +1313,56 @@ def _widget_details_html(w):
             '</details>'
         ) % (sensor_options, metric_options, range_options)
 
+    if wtype == "gauge":
+        sensor_options = "".join(_option(k, w.get("sensor", "ext1"), v) for k, v in CHART_SENSOR_LABELS.items())
+        metric_options = "".join(_option(k, w.get("metric", "pressure_bar"), v) for k, v in GAUGE_METRIC_LABELS.items())
+        low_options = "".join(_option(k, w.get("low_color", "blue"), v) for k, v in GAUGE_COLOR_LABELS.items())
+        high_options = "".join(_option(k, w.get("high_color", "red"), v) for k, v in GAUGE_COLOR_LABELS.items())
+
+        def _num(key, default):
+            try:
+                return "%g" % float(w.get(key, default))
+            except (TypeError, ValueError):
+                return "%g" % default
+        def _opt(key):
+            try:
+                return "%g" % float(w[key])
+            except (KeyError, TypeError, ValueError):
+                return ""
+        return (
+            '<details class="widget-details" open>'
+            '<summary>Sensor, Messgröße, Skala &amp; Farben</summary>'
+            '<div class="row">'
+            '<div><label>Sensor</label><select class="f-chart-sensor">%s</select></div>'
+            '<div><label>Messgröße</label><select class="f-chart-metric">%s</select></div>'
+            '<div><label>Nachkommastellen</label><input type="number" class="f-gauge-decimals" min="0" max="3" step="1" value="%s"></div>'
+            '</div>'
+            '<div class="row">'
+            '<div><label>Skala von</label><input type="number" step="any" class="f-gauge-scale-min" value="%s"></div>'
+            '<div><label>Skala bis</label><input type="number" step="any" class="f-gauge-scale-max" value="%s"></div>'
+            '</div>'
+            '<div class="row">'
+            '<div><label>Amber ab (leer = kein Amber)</label><input type="number" step="any" class="f-gauge-yellow-min" value="%s"></div>'
+            '<div><label>Grün ab (Min)</label><input type="number" step="any" class="f-gauge-green-min" value="%s"></div>'
+            '<div><label>Grün bis (Max)</label><input type="number" step="any" class="f-gauge-green-max" value="%s"></div>'
+            '<div><label>Amber bis (leer = kein Amber)</label><input type="number" step="any" class="f-gauge-yellow-max" value="%s"></div>'
+            '</div>'
+            '<div class="row">'
+            '<div><label>Farbe ganz unten</label><select class="f-gauge-low-color">%s</select></div>'
+            '<div><label>Farbe ganz oben</label><select class="f-gauge-high-color">%s</select></div>'
+            '</div>'
+            '<div class="hint">Beispiel: Skala 0 bis 35 bar, grün von 5 bis 25, amber bis 30 - darüber rot, unter 5 blau. '
+            'Reihenfolge auf der Skala: Farbe unten, Amber, Grün, Amber, Farbe oben. Die Farben sind die des '
+            'Tab5-Farbschemas (hell/dunkel). '
+            'Den Namen (z.B. "Hochdruck") oben im Feld "Titel" eintragen. "Druck (bar)" kommt vom '
+            '4-20-mA-Messgerät (in Vorbereitung); bis dahin zeigt das Gauge "--". Der Sensor ist eine der '
+            'Quellen von <a href="/sensors">/sensors</a>.</div>'
+            '</details>'
+        ) % (sensor_options, metric_options, _esc(str(w.get("decimals", 1))),
+             _num("scale_min", 0), _num("scale_max", 35), _opt("yellow_min"), _num("green_min", 5),
+             _num("green_max", 25), _opt("yellow_max"),
+             low_options, high_options)
+
     if wtype == "pressure_diff":
         # Fester Aufbau (immer Extern 1 vs. Extern 2, immer Liniendiagramm,
         # siehe screens/widget_catalog.py::_build_pressure_diff()) - kein
@@ -1423,7 +1508,7 @@ def _dashboard_layout_rows_html(widgets, grid, cfg=None):
         # Sensor/Messgröße/Zeitraum aber über die normale Details-Sektion
         # (siehe _widget_details_html) - hier nur der frei editierbare
         # Titel in der Zeile selbst plus der (nicht änderbare) Diagrammtyp.
-        is_chart = wtype in ("bar_chart", "line_chart", "pressure_diff")
+        is_chart = wtype in ("bar_chart", "line_chart", "pressure_diff", "gauge")
         checked = "checked" if w.get("enabled", True) else ""
         pos_field_html = _position_grid_html(cols, grid["rows"], w.get("position", "r1-c1"))
 
@@ -1580,7 +1665,7 @@ def _dashboard_layout_rows_html(widgets, grid, cfg=None):
     # NICHT über DASHBOARD_CATEGORIES gelistet, sondern eigene Kategorie
     # direkt vor dem "+ Hinzufügen"-Bereich (siehe addChartRow() in
     # static/dashboard.js).
-    chart_widgets = [w for w in widgets if w.get("type") in ("bar_chart", "line_chart", "pressure_diff")]
+    chart_widgets = [w for w in widgets if w.get("type") in ("bar_chart", "line_chart", "pressure_diff", "gauge")]
     if chart_widgets:
         enabled_count = sum(1 for w in chart_widgets if w.get("enabled", True))
         blocks_html = "".join(_build_block(w) for w in chart_widgets)
@@ -1596,7 +1681,7 @@ def _dashboard_layout_rows_html(widgets, grid, cfg=None):
     # DASHBOARD_CATEGORIES noch nicht kennt), landet hier - damit nie
     # wieder ein Widget "einfach unauffindbar" im Editor verschwindet.
     leftover = [w for w in widgets if w.get("type") not in seen_types
-                and w.get("type") not in ("ha_entity", "ha_switch", "bar_chart", "line_chart", "pressure_diff")]
+                and w.get("type") not in ("ha_entity", "ha_switch", "bar_chart", "line_chart", "pressure_diff", "gauge")]
     if leftover:
         blocks_html = "".join(_build_block(w) for w in leftover)
         sections.append(
@@ -1666,6 +1751,8 @@ def _dashboard_page_html(cfg, profile_id=None):
     body = body.replace("__CHART_METRICS_JSON__", json.dumps(CHART_METRIC_LABELS))
     body = body.replace("__CHART_SENSORS_JSON__", json.dumps(CHART_SENSOR_LABELS))
     body = body.replace("__CHART_RANGES_JSON__", json.dumps(CHART_RANGE_OPTIONS))
+    body = body.replace("__GAUGE_METRICS_JSON__", json.dumps(GAUGE_METRIC_LABELS))
+    body = body.replace("__GAUGE_COLORS_JSON__", json.dumps(GAUGE_COLOR_LABELS))
     return _shell("Dashboard - %s" % profile.get("name", profile_id), body, "dashboard")
 
 
@@ -1686,6 +1773,7 @@ DASHBOARD_BODY = r"""
   <button class="secondary" onclick="addHaRow()">+ Home-Assistant-Kachel hinzufügen</button>
   <button class="secondary" onclick="addChartRow('bar_chart')">+ Balkendiagramm hinzufügen</button>
   <button class="secondary" onclick="addChartRow('line_chart')">+ Liniendiagramm hinzufügen</button>
+  <button class="secondary" onclick="addGaugeRow()">+ Gauge hinzufügen</button>
   <button class="secondary" onclick="addPressureDiffRow()">+ Differenzdruck hinzufügen</button>
   <button onclick="saveDashboardLayout()">Alles speichern</button>
   <button class="secondary" onclick="rebootDevice()">Tab5 neu starten</button>
@@ -1695,9 +1783,10 @@ DASHBOARD_BODY = r"""
 <script>
 window.PAGE_DATA = {cols: __COLS__, rows: __ROWS__, profileId: __PROFILE_ID_JSON__,
   chartMetrics: __CHART_METRICS_JSON__, chartSensors: __CHART_SENSORS_JSON__,
-  chartRanges: __CHART_RANGES_JSON__};
+  chartRanges: __CHART_RANGES_JSON__,
+  gaugeMetrics: __GAUGE_METRICS_JSON__, gaugeColors: __GAUGE_COLORS_JSON__};
 </script>
-<script src="/static/dashboard.js?v=8"></script>
+<script src="/static/dashboard.js?v=11"></script>
 
 """
 
@@ -3160,7 +3249,7 @@ async def _handle_request(reader, writer, request_line):
             fields = _parse_qs(body.decode())
             cfg = cfg_load()
             sources = []
-            for i in (1, 2):
+            for i in range(1, MAX_EXTERNAL + 1):
                 sources.append({
                     "name": fields.get("ext%d_name" % i) or ("Extern %d" % i),
                     "base_url": (fields.get("ext%d_base_url" % i) or "").strip(),

@@ -132,6 +132,9 @@ _DEFAULT_DASHBOARD_WIDGETS = [
     # Profile nach). Diese drei neuen Widget-Typen fehlten hier bisher.
     {"id": "air_quality_ext1", "type": "air_quality_ext1", "position": "r1-c1", "enabled": False},
     {"id": "air_quality_ext2", "type": "air_quality_ext2", "position": "r1-c1", "enabled": False},
+    {"id": "air_quality_ext3", "type": "air_quality_ext3", "position": "r1-c1", "enabled": False},
+    {"id": "air_quality_ext4", "type": "air_quality_ext4", "position": "r1-c1", "enabled": False},
+    {"id": "air_quality_ext5", "type": "air_quality_ext5", "position": "r1-c1", "enabled": False},
     {"id": "wled_light", "type": "wled_light", "position": "r1-c1", "enabled": False},
     # Lärmpegel (Nutzerwunsch, Noise-Level-Anzeige aus dem Core2-Projekt) -
     # aktualisiert sich sekündlich, solange das Widget auf dem aktiven
@@ -302,6 +305,9 @@ DEFAULTS = {
         "external_sources": [
             {"name": "Extern 1", "base_url": "", "enabled": False},
             {"name": "Extern 2", "base_url": "", "enabled": False},
+            {"name": "Extern 3", "base_url": "", "enabled": False},
+            {"name": "Extern 4", "base_url": "", "enabled": False},
+            {"name": "Extern 5", "base_url": "", "enabled": False},
         ],
     },
     "iaq": {

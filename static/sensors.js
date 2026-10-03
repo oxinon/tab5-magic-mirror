@@ -7,7 +7,7 @@
 const EXTERNAL_SOURCES = PAGE_DATA.externalSources;
 // Farbe steht für die QUELLE (gleiche Zuordnung wie im gemeinsamen Design):
 // Lokal = --s1, Extern 1 = --s2, Extern 2 = --s3.
-const SOURCE_DOT = {local: 'var(--s1)', remote: 'var(--muted)', ext: ['var(--s2)', 'var(--s3)']};
+const SOURCE_DOT = {local: 'var(--s1)', remote: 'var(--muted)', ext: ['var(--s2)', 'var(--s3)', 'var(--s4)', 'var(--s5)', 'var(--s6)']};
 
 function metricHtml(label, value, unit) {
   return '<div class="metric"><div class="label">' + label + '</div><div class="value">' +
@@ -118,12 +118,15 @@ function saveSensorOffsets() {
 }
 
 function saveExternalSources() {
-  const body = 'ext1_name=' + encodeURIComponent(document.getElementById('ext1-name').value) +
-    '&ext1_base_url=' + encodeURIComponent(document.getElementById('ext1-base-url').value) +
-    '&ext1_enabled=' + (document.getElementById('ext1-enabled').checked ? '1' : '0') +
-    '&ext2_name=' + encodeURIComponent(document.getElementById('ext2-name').value) +
-    '&ext2_base_url=' + encodeURIComponent(document.getElementById('ext2-base-url').value) +
-    '&ext2_enabled=' + (document.getElementById('ext2-enabled').checked ? '1' : '0');
+  const parts = [];
+  for (let i = 1; i <= 5; i++) {
+    const name = document.getElementById('ext' + i + '-name');
+    if (!name) continue;
+    parts.push('ext' + i + '_name=' + encodeURIComponent(name.value));
+    parts.push('ext' + i + '_base_url=' + encodeURIComponent(document.getElementById('ext' + i + '-base-url').value));
+    parts.push('ext' + i + '_enabled=' + (document.getElementById('ext' + i + '-enabled').checked ? '1' : '0'));
+  }
+  const body = parts.join('&');
   fetch('/external-sources/save', {
     method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: body,
   }).then(r => r.json()).then(() => {

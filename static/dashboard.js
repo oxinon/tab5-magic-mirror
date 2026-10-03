@@ -404,6 +404,78 @@ function addChartRow(chartType) {
   recomputeRowSpanOptions(row);
 }
 
+// "+ Gauge hinzufügen" - gleiches Prinzip wie addChartRow(), dazu Skala
+// und Ampel-Bereich (siehe web_server.py::_widget_details_html()).
+function addGaugeRow() {
+  const widget = {
+    id: 'gauge_' + Date.now().toString(36),
+    type: 'gauge', title: '', position: 'r1-c1', col_span: 1, row_span: 1,
+    enabled: true, sensor: 'ext1', metric: 'pressure_bar', decimals: 1,
+    scale_min: 0, scale_max: 35, green_min: 5, green_max: 25, low_color: 'blue', high_color: 'red',
+  };
+  const opts = (map, sel) => Object.entries(map)
+    .map(([k, v]) => '<option value="' + k + '"' + (k === sel ? ' selected' : '') + '>' + v + '</option>').join('');
+  const num = (cls, v) => '<input type="number" step="any" class="' + cls + '" value="' + v + '">';
+
+  const block = document.createElement('div');
+  block.className = 'widget-block';
+  block.dataset.widget = JSON.stringify(widget);
+  block.innerHTML =
+    '<div class="layout-row" data-cols="' + PAGE_DATA.cols + '" data-rows="' + PAGE_DATA.rows + '" data-ha="false">' +
+    '<input type="text" class="title-input" value="" placeholder="Titel (optional)" style="width:170px;">' +
+    '<div class="layout-row-label">Gauge</div>' +
+    '<div class="widget-controls-col">' +
+    '<label class="layout-checkbox"><input type="checkbox" class="enabled-cb" checked>an</label>' +
+    '<div class="span-radio-group" data-type-max="2"><label class="span-option">' +
+    '<input type="radio" class="span-radio" name="span_' + widget.id + '" value="1" checked>1x</label></div>' +
+    '<div class="row-span-radio-group" data-type-max="2"><label class="span-option">' +
+    '<input type="radio" class="row-span-radio" name="rowspan_' + widget.id + '" value="1" checked>1x</label></div>' +
+    '</div>' +
+    '<div class="pos-grid-wrap">' + buildPositionGridHtml(PAGE_DATA.cols, PAGE_DATA.rows, 'r1-c1') + '</div>' +
+    '<button type="button" class="remove secondary" onclick="this.closest(\'.widget-block\').remove()">&times;</button>' +
+    '</div>' +
+    '<details class="widget-details" open>' +
+    '<summary>Sensor, Messgröße, Skala &amp; Farben</summary>' +
+    '<div class="row">' +
+    '<div><label>Sensor</label><select class="f-chart-sensor">' + opts(PAGE_DATA.chartSensors, widget.sensor) + '</select></div>' +
+    '<div><label>Messgröße</label><select class="f-chart-metric">' + opts(PAGE_DATA.gaugeMetrics, widget.metric) + '</select></div>' +
+    '<div><label>Nachkommastellen</label><input type="number" class="f-gauge-decimals" min="0" max="3" step="1" value="1"></div>' +
+    '</div>' +
+    '<div class="row">' +
+    '<div><label>Skala von</label>' + num('f-gauge-scale-min', widget.scale_min) + '</div>' +
+    '<div><label>Skala bis</label>' + num('f-gauge-scale-max', widget.scale_max) + '</div>' +
+    '</div>' +
+    '<div class="row">' +
+    '<div><label>Amber ab (leer = kein Amber)</label>' + num('f-gauge-yellow-min', '') + '</div>' +
+    '<div><label>Grün ab (Min)</label>' + num('f-gauge-green-min', widget.green_min) + '</div>' +
+    '<div><label>Grün bis (Max)</label>' + num('f-gauge-green-max', widget.green_max) + '</div>' +
+    '<div><label>Amber bis (leer = kein Amber)</label>' + num('f-gauge-yellow-max', '') + '</div>' +
+    '</div>' +
+    '<div class="row">' +
+    '<div><label>Farbe ganz unten</label><select class="f-gauge-low-color">' + opts(PAGE_DATA.gaugeColors, widget.low_color) + '</select></div>' +
+    '<div><label>Farbe ganz oben</label><select class="f-gauge-high-color">' + opts(PAGE_DATA.gaugeColors, widget.high_color) + '</select></div>' +
+    '</div>' +
+    '<div class="hint">Beispiel: Skala 0 bis 35 bar, grün von 5 bis 25, amber bis 30 - darüber rot, unter 5 blau. ' +
+    'Den Namen (z.B. "Hochdruck") oben im Feld "Titel" eintragen.</div>' +
+    '</details>';
+
+  let targetBody = null;
+  document.querySelectorAll('.widget-category summary').forEach(summary => {
+    if (summary.textContent.indexOf('Diagramme') !== -1) {
+      targetBody = summary.parentElement.querySelector('.category-body');
+    }
+  });
+  (targetBody || document.getElementById('dashboard-layout-rows')).appendChild(block);
+  const row = block.querySelector('.layout-row');
+  wirePositionGrid(row);
+  row.querySelector('.position-select').addEventListener('change', () => {
+    recomputeSpanOptions(row);
+    recomputeRowSpanOptions(row);
+  });
+  recomputeSpanOptions(row);
+  recomputeRowSpanOptions(row);
+}
+
 // "+ Differenzdruck hinzufügen" (Nutzerwunsch: Luftdruck Extern 1 vs.
 // Extern 2 gegenüberstellen) - gleiches Grundprinzip wie addChartRow()
 // oben, aber ohne Sensor/Messgröße-Auswahl (fester Aufbau, siehe
@@ -592,6 +664,24 @@ function applyWidgetDetails(widget, block) {
     widget.sensor = block.querySelector('.f-chart-sensor').value;
     widget.metric = block.querySelector('.f-chart-metric').value;
     widget.range_s = parseInt(block.querySelector('.f-chart-range').value, 10);
+    const titleEl = block.querySelector('.title-input');
+    if (titleEl) widget.title = titleEl.value.trim();
+  } else if (type === 'gauge') {
+    const num = (cls, dflt) => { const v = parseFloat(block.querySelector(cls).value); return isNaN(v) ? dflt : v; };
+    widget.sensor = block.querySelector('.f-chart-sensor').value;
+    widget.metric = block.querySelector('.f-chart-metric').value;
+    widget.decimals = Math.min(3, Math.max(0, Math.round(num('.f-gauge-decimals', 1))));
+    let lo = num('.f-gauge-scale-min', 0), hi = num('.f-gauge-scale-max', 35);
+    if (hi < lo) { const t = lo; lo = hi; hi = t; }
+    let g0 = num('.f-gauge-green-min', lo), g1 = num('.f-gauge-green-max', hi);
+    if (g1 < g0) { const t = g0; g0 = g1; g1 = t; }
+    widget.scale_min = lo; widget.scale_max = hi; widget.green_min = g0; widget.green_max = g1;
+    const y0 = parseFloat(block.querySelector('.f-gauge-yellow-min').value);
+    const y1 = parseFloat(block.querySelector('.f-gauge-yellow-max').value);
+    if (isNaN(y0)) delete widget.yellow_min; else widget.yellow_min = Math.min(y0, g0);
+    if (isNaN(y1)) delete widget.yellow_max; else widget.yellow_max = Math.max(y1, g1);
+    widget.low_color = block.querySelector('.f-gauge-low-color').value;
+    widget.high_color = block.querySelector('.f-gauge-high-color').value;
     const titleEl = block.querySelector('.title-input');
     if (titleEl) widget.title = titleEl.value.trim();
   } else if (type === 'pressure_diff') {

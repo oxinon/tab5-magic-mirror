@@ -345,7 +345,7 @@ def fetch_crypto(widget_cfg):
            "&include_24hr_change=true") % (ids, currency)
     try:
         # CoinGecko blockt Anfragen ohne "beschreibenden" User-Agent mit 403.
-        r = requests.get(url, timeout=12, headers={"User-Agent": "Tab5MagicMirror/1.0 (MicroPython; ESP32)"})
+        r = requests.get(url, timeout=12, headers={"User-Agent": "Tab5Dash/1.0 (MicroPython; ESP32)"})
         data = r.json()
         try:
             r.close()
@@ -393,7 +393,7 @@ def fetch_stocks(widget_cfg):
     for sym in symbols:
         url = "https://query1.finance.yahoo.com/v8/finance/chart/%s?range=5d&interval=1d" % sym
         try:
-            r = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0 (compatible; Tab5MagicMirror/1.0)"})
+            r = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0 (compatible; Tab5Dash/1.0)"})
             data = r.json()
             try:
                 r.close()
@@ -675,6 +675,10 @@ def fetch_climate_ext(widget_cfg):
         pressure_hpa = bme.get("pressure")
         iaq_score = iaq.get("score")
         msg = bme.get("msg") or iaq.get("msg")
+        # Drucksensor (4-20 mA, in Vorbereitung): Block "ain" {ok, bar, ma}
+        # in /api/status des Messgeraets - fuer das Gauge-Widget
+        ain = data.get("ain") or {}
+        pressure_bar = ain.get("bar") if ain.get("ok", True) else None
         if not ok and temp_c is None:
             msg = msg or "Sensor am externen Gerät nicht verfügbar"
         # Zusatzfelder für /api/data (Core2-SensorHub-Format, siehe api_data.py)
@@ -683,7 +687,8 @@ def fetch_climate_ext(widget_cfg):
                 "gas_ohm": bme.get("gas"), "gas_seq": bme.get("gas_seq"),
                 "iaq_ok": iaq.get("ok", True), "iaq_confidence": iaq.get("confidence"),
                 "iaq_mode": iaq.get("mode"), "device_name": data.get("device_name"),
-                "mem_free": data.get("mem_free"), "sensor_error": data.get("sensor_error")}
+                "mem_free": data.get("mem_free"), "sensor_error": data.get("sensor_error"),
+                "pressure_bar": pressure_bar}
     except Exception as e:
         return {"ok": False, "msg": "Externes Raumklima nicht erreichbar: %s" % e}
 

@@ -18,6 +18,7 @@ MP="mpremote connect $PORT resume"
 
 echo ">>> static web/ kopieren"
 $MP cp static/style.css :static/style.css
+$MP cp static/logo.png :static/logo.png
 $MP cp static/start.js :static/start.js
 $MP cp static/sensors.js :static/sensors.js
 $MP cp static/dashboard.js :static/dashboard.js

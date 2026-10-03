@@ -303,13 +303,14 @@ history = TieredHistory(keys=HISTORY_KEYS)
 history_long = None   # früher grober 5-Minuten-Verlauf - steckt jetzt in history
 
 # ---------------------------------------------------------------------------
-# Bis zu 2 externe Core2-MiniDash-BME688-Sensoren (Phase A)
+MAX_EXTERNAL = 5   # wie die fünf Plätze am Core2-SensorHub
+# Bis zu 5 externe Messgeräte (NanoC6/Atom, nur lesend über /api/status)
 # - jeweils ein eigener In-RAM-Ringpuffer, analog zu `history`
 # oben, aber gefuellt von external_sensor_log_task() (siehe unten) statt
 # von local_sensor_log_task(). Nur die ersten 2 Eintraege aus der Config
 # werden beruecksichtigt, auch falls dort versehentlich mehr stehen.
 # ---------------------------------------------------------------------------
-external_sources_cfg = [dict(s) for s in room_sensor_cfg.get("external_sources", [])[:2]]
+external_sources_cfg = [dict(s) for s in room_sensor_cfg.get("external_sources", [])[:MAX_EXTERNAL]]
 # Sensor-Hub (sensor_hub.py): Extern 1/2 kommen direkt von den NanoC6 statt
 # über eine eigene Adresse. Markierung "hub" nur in dieser Kopie (nicht in
 # config.json) - so gelten die Quellen überall als konfiguriert, und
@@ -320,7 +321,7 @@ if HUB_ENABLED:
     for _src in external_sources_cfg:
         _src["base_url"] = HUB_MARKER
         _src["enabled"] = True   # Slot 1/2 des Hubs sind immer Extern 1/2
-external_histories = [TieredHistory(keys=HISTORY_KEYS[:4]) for _ in external_sources_cfg]
+external_histories = [TieredHistory(keys=HISTORY_KEYS[:4] + ("pressure_bar",)) for _ in external_sources_cfg]
 # Differenzdruck Extern 1 - Extern 2 als ROHWERT in Pa (ohne Nullabgleich
 # und Umkehrung) - das Differenzdruck-Widget wendet Nullpunkt/Umkehrung aus
 # /sensors beim Zeichnen an, ein neuer Nullabgleich wirkt damit sofort auf
@@ -1200,13 +1201,13 @@ def _fetch_external_climate(screen, parts):
 # Extern 1/2 (Adresse unter /sensors): je Quelle der letzte Abruf mit den
 # Feldern, die api_data.py für "sensors" braucht (Format wie sensor_hub).
 # ---------------------------------------------------------------------------
-_ext_api = [None, None]
+_ext_api = [None] * MAX_EXTERNAL
 _ext_api_fresh = [False]
 EXT_OFFLINE_AFTER_S = 90   # externe Quellen werden alle 20 s abgefragt
 
 
 def _update_ext_api_state(idx, data):
-    if idx > 1:
+    if idx >= len(_ext_api):
         return
     now = time.ticks_ms()
     prev = _ext_api[idx] or {}
@@ -1249,7 +1250,7 @@ def _api_sensors():
     """Extern 1/2 für /api/data - online/ok/msg wie beim Core2-SensorHub."""
     now = time.ticks_ms()
     out = []
-    for idx in range(2):
+    for idx in range(max(2, len(external_sources_cfg))):
         st = dict(_ext_api[idx] or {})
         src = external_sources_cfg[idx] if idx < len(external_sources_cfg) else {}
         st.setdefault("slot", idx + 1)
@@ -1388,8 +1389,9 @@ async def external_sensor_log_task():
         for widget_id, data in ext_results.items():
             idx = _EXTERNAL_SOURCE_IDS.index(widget_id)
             _update_ext_api_state(idx, data)
-            if data and data.get("ok"):
-                values = {k: data.get(k) for k in ("temp_c", "humidity", "pressure_hpa", "iaq_score")
+            # Ein reines Druck-Messgeraet hat keinen BME ("ok" fehlt dort)
+            if data and (data.get("ok") or data.get("pressure_bar") is not None):
+                values = {k: data.get(k) for k in ("temp_c", "humidity", "pressure_hpa", "iaq_score", "pressure_bar")
                           if data.get(k) is not None}
                 if values:
                     external_histories[idx].add(values)
@@ -1627,7 +1629,7 @@ def _get_external_sensors_state():
             idx = external_sources_cfg.index(src_cfg)
             if not src_cfg.get("enabled"):
                 msg = "Nicht aktiviert (Haken setzen, speichern, neu starten)"
-            elif idx < 2 and _ext_api[idx] and _ext_api[idx].get("msg"):
+            elif idx < len(_ext_api) and _ext_api[idx] and _ext_api[idx].get("msg"):
                 msg = _ext_api[idx]["msg"]
             out.append({"name": name, "ok": False, "msg": msg})
             continue
