@@ -679,16 +679,17 @@ PAGE_SHELL = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__TITLE__</title>
 __CHART_JS_TAG__
-<link rel="stylesheet" href="/static/style.css?v=6">
+<link rel="stylesheet" href="/static/style.css?v=7">
 </head>
 <body>
 <div class="wrap">
 <header class="top">
   <div class="brand">
+    <picture><source srcset="/static/logo-dark.png" media="(prefers-color-scheme: dark)"><img class="logo" src="/static/logo-light.png" alt="The Technician - oxinon.com"></picture>
+    <span class="sep" aria-hidden="true"></span>
     <div class="mark" aria-hidden="true">T5</div>
     <div><h1>__HEADING__</h1><div class="sub">M5Stack Tab5 &middot; Web-UI</div></div>
   </div>
-  <img class="logo" src="/static/logo.png" alt="">
   <div class="pills">
     <span id="hdr-wifi" class="pill"><i>&middot;</i>WLAN</span>
     <span id="hdr-load" class="pill"><i>&middot;</i>Auslastung</span>
