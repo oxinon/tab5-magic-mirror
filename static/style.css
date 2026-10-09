@@ -11,9 +11,9 @@ Rein statisch, keine serverseitigen Platzhalter.
 :root {
   --page:#f9f9f7; --surface:#fcfcfb; --tile:#f0efec; --tile2:#e6e5df;
   --line:rgba(11,11,11,.1); --text:#0b0b0b; --text2:#52514e; --muted:#898781;
-  --grid:#e1e0d9; --accent:#2a78d6; --accent-soft:rgba(42,120,214,.12);
-  --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; --s4:#8e5bd0; --s5:#c79a12; --s6:#d0458c;
-  --good:#0ca30c; --warning:#fab219; --serious:#ec835a; --critical:#d03b3b; --info:#2a78d6;
+  --grid:#e1e0d9; --accent:#244078; --accent-soft:rgba(36,64,120,.12);
+  --s1:#244078; --s2:#eb6834; --s3:#1baf7a; --s4:#8e5bd0; --s5:#c79a12; --s6:#d0458c;
+  --good:#0ca30c; --warning:#fab219; --serious:#ec835a; --critical:#d03b3b; --info:#244078;
   color-scheme:light;
 }
 @media (prefers-color-scheme: dark) {
@@ -21,8 +21,8 @@ Rein statisch, keine serverseitigen Platzhalter.
     color-scheme:dark;
     --page:#0d0d0d; --surface:#1a1a19; --tile:#222220; --tile2:#2c2c2a;
     --line:rgba(255,255,255,.1); --text:#fff; --text2:#c3c2b7; --muted:#898781;
-    --grid:#2c2c2a; --accent:#3987e5; --accent-soft:rgba(57,135,229,.16);
-    --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#a07ae0; --s5:#d6ad2e; --s6:#e062a3; --info:#3987e5;
+    --grid:#2c2c2a; --accent:#5b81c2; --accent-soft:rgba(91,129,194,.16);
+    --s1:#5b81c2; --s2:#d95926; --s3:#199e70; --s4:#a07ae0; --s5:#d6ad2e; --s6:#e062a3; --info:#5b81c2;
   }
 }
 
