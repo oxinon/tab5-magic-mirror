@@ -805,7 +805,7 @@ PAGE_SHELL = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__TITLE__</title>
 __CHART_JS_TAG__
-<link rel="stylesheet" href="/static/style.css?v=13">
+<link rel="stylesheet" href="/static/style.css?v=14">
 </head>
 <body>
 <div class="wrap">
@@ -1089,7 +1089,7 @@ SENSORS_BODY = """
   <h2>Externe Messgeräte (Extern 1-5)</h2>
   <div class="hint">NanoC6, Atom o.ä. mit <code>/api/status</code>. Sie erscheinen bei den Live-Werten und sind
   in Klima-, Luftqualitäts-, Diagramm- und Gauge-Kacheln als Quelle "Extern 1-5" wählbar.
-  <b>Wirkt erst nach einem Neustart</b> (Button auf <a href="/system">/system</a>).</div>
+  Änderungen wirken nach dem Speichern ohne Neustart (erste Werte nach bis zu 20 s).</div>
   <table class="ext-table">
     <thead><tr><th>#</th><th>Name</th><th>Adresse</th><th>an</th></tr></thead>
     <tbody>
@@ -1987,6 +1987,11 @@ def _dashboard_page_html(cfg, profile_id=None):
     body = body.replace("__ROWS__", str(grid["rows"]))
     body = body.replace("__PROFILE_ID_JSON__", _json_script(profile_id or "dashboard1"))
     body = body.replace("__ADD_MENU__", _add_menu_html(grid, cfg))
+    sc = cfg.get("screens", {})
+    body = body.replace("__PROFILE_ROTATE__", "checked" if profile.get("rotate", True) else "")
+    body = body.replace("__DISP_SWIPE__", "checked" if sc.get("swipe", True) else "")
+    body = body.replace("__DISP_ROTATE__", str(int(sc.get("auto_rotate_s", 0) or 0)))
+    body = body.replace("__DISP_PAUSE__", str(int(sc.get("auto_rotate_pause_s", 60) or 0)))
     return _shell("Dashboard - %s" % profile.get("name", profile_id), body, "dashboard")
 
 
@@ -1998,6 +2003,7 @@ DASHBOARD_BODY = r"""
     <div>
       <label>Name dieses Dashboards</label>
       <input type="text" id="profile-name-input" value="__PROFILE_NAME__" style="max-width:300px;">
+      <label class="layout-checkbox"><input type="checkbox" id="profile-rotate" __PROFILE_ROTATE__>Beim automatischen Wechsel zeigen</label>
     </div>
     __ACTIVATE_BUTTON__
   </div>
@@ -2022,6 +2028,22 @@ DASHBOARD_BODY = r"""
     <button onclick="saveDashboardLayout()">Alles speichern</button>
     <button class="secondary" onclick="rebootDevice()">Tab5 neu starten</button>
   </div>
+  <details class="widget-library display-settings">
+    <summary>Dashboard-Wechsel am Tab5 (für alle Dashboards)</summary>
+    <label class="layout-checkbox"><input type="checkbox" id="disp-swipe" __DISP_SWIPE__>Wischen nach links/rechts wechselt das Dashboard</label>
+    <div class="row">
+      <div><label>Automatisch wechseln alle (s, 0 = aus)</label>
+      <input type="number" id="disp-rotate" min="0" max="3600" step="5" value="__DISP_ROTATE__"></div>
+      <div><label>Nach Berührung pausieren (s)</label>
+      <input type="number" id="disp-pause" min="0" max="3600" step="5" value="__DISP_PAUSE__"></div>
+    </div>
+    <div class="hint">Der automatische Wechsel zeigt der Reihe nach alle Dashboards mit Haken bei
+    "Beim automatischen Wechsel zeigen" und speichert dabei nichts. Tippen, Wischen oder das
+    Burger-Menü pausieren ihn für die eingestellte Zeit.</div>
+    <button type="button" class="secondary" onclick="saveDisplaySettings()">Wechsel-Einstellungen speichern</button>
+    <div id="display-status" class="save-status"></div>
+  </details>
+
   <div class="hint">Position, Größe und An/Aus wirken nach dem Speichern sofort, ohne Neustart.
   Unter "Details" bzw. "Quelle" einer Kachel stehen ihre Einstellungen (z.B. RSS-Quellen,
   Standort, Sensor).</div>
@@ -2030,7 +2052,7 @@ DASHBOARD_BODY = r"""
 <script>
 window.PAGE_DATA = {cols: __COLS__, rows: __ROWS__, profileId: __PROFILE_ID_JSON__};
 </script>
-<script src="/static/dashboard.js?v=15"></script>
+<script src="/static/dashboard.js?v=16"></script>
 
 """
 
@@ -2513,8 +2535,7 @@ SYSTEM_BODY = """
   "http://192.168.1.40", NICHT den vollen Pfad). Das Widget schickt jeden
   Befehl an ALLE hier aktivierten Geräte gleichzeitig. WICHTIG: wirkt erst
   nach einem Neustart des Geräts (Button oben auf dieser Seite) - diese
-  Liste wird nur beim Boot eingelesen, genau wie die externen Sensor-
-  Quellen auf der <a href="/sensors">/sensors</a>-Seite.</div>
+  Liste wird nur beim Boot eingelesen.</div>
   <div class="row">
     <div>
       <label>WLED 1 - Adresse (z.B. http://192.168.1.40)</label>
@@ -3480,16 +3501,9 @@ async def _handle_request(reader, writer, request_line):
             await _send(writer, "200 OK", "application/json", json.dumps({"ok": True}))
 
         elif path == "/external-sources/save" and method == "POST":
-            # Bis zu 2 externe BME688-Quellen fuers Sensor-Dashboard (siehe
-            # config.py DEFAULTS "room_sensor.external_sources" und
-            # screens/sensor_history_screen.py) - ANDERS als die uebrigen
-            # /save-Felder oben wirkt das NICHT sofort: main.py liest
-            # external_sources_cfg nur einmal beim Boot in eine feste Liste
-            # ein (siehe main.py::external_sensor_log_task()-Docstring),
-            # daher hier explizit KEIN request_reload()-Aufruf (der baut nur
-            # das Dashboard neu, liest main.py's Modul-Variablen nicht neu
-            # ein) - stattdessen weist die Seite (SENSORS_BODY-Hinweistext)
-            # auf den noetigen Neustart ueber /system hin.
+            # Extern 1-5 (config.py "room_sensor.external_sources"). Wirkt ohne
+            # Neustart: der Live-Reload ruft main.py::_refresh_external_sources()
+            # auf, der Abfrage-Task übernimmt Änderungen ebenfalls selbst.
             fields = _parse_qs(body.decode())
             cfg = cfg_load()
             sources = []
@@ -3501,6 +3515,9 @@ async def _handle_request(reader, writer, request_line):
                 })
             cfg["room_sensor"]["external_sources"] = sources
             cfg_save(cfg)
+            # main.py übernimmt die Quellen beim Neuaufbau (_refresh_external_sources)
+            if request_reload:
+                request_reload()
             await _send(writer, "200 OK", "application/json", json.dumps({"ok": True}))
 
         elif path == "/system/wled-lights" and method == "POST":
@@ -3662,6 +3679,8 @@ async def _handle_request(reader, writer, request_line):
                                 if k not in w and k in old:
                                     w[k] = old[k]
                     profile["widgets"] = widgets
+                    if "rotate" in payload:
+                        profile["rotate"] = bool(payload.get("rotate"))
                     name = str(name).strip()[:40] if name else ""
                     if name:
                         profile["name"] = name
@@ -3669,6 +3688,32 @@ async def _handle_request(reader, writer, request_line):
                     if request_reload and profile_id == cfg["screens"].get("active_dashboard_id"):
                         request_reload()
                     await _send(writer, "200 OK", "application/json", json.dumps({"ok": True}))
+
+        elif path == "/dashboard/display-settings" and method == "POST":
+            # Wischen + automatischer Wechsel (config.py screens.swipe/
+            # auto_rotate_s/auto_rotate_pause_s) - main.py liest das laufend
+            # aus dem Cache, kein Neuaufbau nötig.
+            try:
+                data = json.loads(body.decode())
+            except Exception:
+                data = None
+            if not isinstance(data, dict):
+                await _send(writer, "400 Bad Request", "application/json", json.dumps({"ok": False}))
+            else:
+                cfg = cfg_load()
+                sc = cfg.setdefault("screens", {})
+                sc["swipe"] = bool(data.get("swipe", True))
+
+                def _secs(v, default, lo):
+                    try:
+                        v = int(float(v))
+                    except (TypeError, ValueError):
+                        return default
+                    return 0 if v <= 0 else max(lo, min(3600, v))
+                sc["auto_rotate_s"] = _secs(data.get("auto_rotate_s"), 0, 5)
+                sc["auto_rotate_pause_s"] = _secs(data.get("auto_rotate_pause_s"), 60, 0)
+                cfg_save(cfg)
+                await _send(writer, "200 OK", "application/json", json.dumps({"ok": True}))
 
         elif path == "/dashboard/set-active" and method == "POST":
             # Umschalten, welches Profil am GERÄT angezeigt wird, direkt

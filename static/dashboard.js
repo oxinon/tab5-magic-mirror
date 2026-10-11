@@ -717,6 +717,7 @@ function saveDashboardLayout() {
     body: JSON.stringify({
       profile_id: PAGE_DATA.profileId,
       name: nameInput ? nameInput.value.trim() : null,
+      rotate: (document.getElementById('profile-rotate') || {checked: true}).checked,
       widgets: widgets,
     }),
   }).then(r => r.json()).then(res => {
@@ -728,6 +729,23 @@ function saveDashboardLayout() {
     }
   }).catch(() => {
     document.getElementById('layout-status').textContent = 'Gerät nicht erreichbar.';
+  });
+}
+
+function saveDisplaySettings() {
+  const num = id => { const v = parseInt(document.getElementById(id).value, 10); return isNaN(v) ? 0 : v; };
+  fetch('/dashboard/display-settings', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      swipe: document.getElementById('disp-swipe').checked,
+      auto_rotate_s: num('disp-rotate'),
+      auto_rotate_pause_s: num('disp-pause'),
+    }),
+  }).then(r => r.json()).then(res => {
+    document.getElementById('display-status').textContent = res.ok
+      ? 'Gespeichert um ' + new Date().toLocaleTimeString() + ' - wirkt sofort.' : 'Fehler beim Speichern.';
+  }).catch(() => {
+    document.getElementById('display-status').textContent = 'Gerät nicht erreichbar.';
   });
 }
 

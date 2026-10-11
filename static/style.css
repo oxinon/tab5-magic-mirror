@@ -307,3 +307,5 @@ table.ext-table td.ext-on input { width:auto; margin:0; accent-color:var(--accen
 .check-row { display:flex; flex-wrap:wrap; gap:6px 18px; margin:8px 0 4px; }
 .check-row .layout-checkbox { margin:0; }
 .mirror-alarms { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px; }
+details.display-settings { margin-top:14px; }
+details.display-settings .layout-checkbox { margin-top:4px; }

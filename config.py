@@ -404,6 +404,13 @@ DEFAULTS = {
              "widgets": _clone_default_dashboard_widgets()},
         ],
         "active_dashboard_id": "dashboard1",
+        # Dashboard-Wechsel am Gerät: Wischen nach links/rechts, und optional
+        # automatisches Durchwechseln (0 = aus). Nach einer Berührung wartet
+        # der automatische Wechsel auto_rotate_pause_s Sekunden. Welche
+        # Dashboards mitlaufen, steht je Profil im Feld "rotate" (Standard ja).
+        "swipe": True,
+        "auto_rotate_s": 0,
+        "auto_rotate_pause_s": 60,
     },
     "brightness": 80,
     "theme_mode": "dark",   # "dark" | "light" - siehe theme.py::set_mode(), jetzt im Web-UI (/system) statt auf dem Tab5-Screen

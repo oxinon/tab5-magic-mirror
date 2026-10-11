@@ -131,7 +131,7 @@ function saveExternalSources() {
     method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: body,
   }).then(r => r.json()).then(() => {
     document.getElementById('external-sources-save-status').textContent =
-      'Gespeichert um ' + new Date().toLocaleTimeString() + ' - wirkt erst nach einem Neustart (/system).';
+      'Gespeichert um ' + new Date().toLocaleTimeString() + ' - wirkt ohne Neustart, erste Werte nach bis zu 20 s.';
   }).catch(() => {
     document.getElementById('external-sources-save-status').textContent = 'Gerät nicht erreichbar.';
   });

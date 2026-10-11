@@ -214,6 +214,20 @@ air_sensor_manager = SensorManager(
     mode=room_sensor_cfg["mode"],
 )
 
+# Gerade ANGEZEIGTES Profil, wenn es vom gespeicherten "active_dashboard_id"
+# abweicht (automatischer Wechsel speichert nicht bei jedem Schritt auf den
+# Flash). None = gespeichertes Profil anzeigen.
+_runtime_profile_id = None
+
+
+def _get_shown_dashboard_profile(fresh_cfg):
+    if _runtime_profile_id:
+        for profile in fresh_cfg["screens"]["dashboards"]:
+            if profile.get("id") == _runtime_profile_id:
+                return profile
+    return _get_active_dashboard_profile(fresh_cfg)
+
+
 def _get_active_dashboard_profile(fresh_cfg):
     """Multi-Dashboard-Feature (Nutzerwunsch: "Dashboard 1"/"Dashboard 2"
     umschaltbar, z.B. Arbeit/Zuhause) - findet das gerade aktive Profil
@@ -310,6 +324,10 @@ MAX_EXTERNAL = 5   # wie die fünf Plätze am Core2-SensorHub
 # werden beruecksichtigt, auch falls dort versehentlich mehr stehen.
 # ---------------------------------------------------------------------------
 external_sources_cfg = [dict(s) for s in room_sensor_cfg.get("external_sources", [])[:MAX_EXTERNAL]]
+# Immer alle 5 Plätze anlegen - so kann eine Quelle später über /sensors
+# ohne Neustart dazukommen (siehe _refresh_external_sources()).
+while len(external_sources_cfg) < MAX_EXTERNAL:
+    external_sources_cfg.append({"name": "Extern %d" % (len(external_sources_cfg) + 1), "base_url": "", "enabled": False})
 external_histories = [TieredHistory(keys=HISTORY_KEYS[:4] + ("pressure_bar",)) for _ in external_sources_cfg]
 # Differenzdruck Extern 1 - Extern 2 als ROHWERT in Pa (ohne Nullabgleich
 # und Umkehrung) - das Differenzdruck-Widget wendet Nullpunkt/Umkehrung aus
@@ -431,15 +449,18 @@ try:
         switch_dashboard_profile=lambda pid: _switch_dashboard_profile(pid),
         get_dashboard_profiles=lambda: [
             {"id": p["id"], "name": p.get("name", p["id"])}
-            for p in config.load()["screens"]["dashboards"]
+            for p in config.load_readonly()["screens"]["dashboards"]
         ],
-        get_active_dashboard_id=lambda: config.load()["screens"].get("active_dashboard_id"),
+        get_active_dashboard_id=lambda: _shown_profile_id(),
     )
 
     def _build_dashboard_screen():
         global dashboard_screen
-        fresh_cfg = config.load()
-        active_profile = _get_active_dashboard_profile(fresh_cfg)
+        # Zwischengespeicherte Konfiguration (config.load_readonly) statt
+        # config.load(): spart beim Dashboard-Wechsel das erneute Lesen und
+        # Umrechnen von config.json; jede Speicherung leert den Cache.
+        fresh_cfg = config.load_readonly()
+        active_profile = _get_shown_dashboard_profile(fresh_cfg)
         dashboard_screen = DashboardScreen(
             screen_config=active_profile,
             api_client=api,
@@ -474,26 +495,21 @@ try:
         web_server.relay_set_from_partner = dashboard_screen.set_relay_state
         web_server.get_widget_snapshot = dashboard_screen.get_snapshot
 
-    def _switch_dashboard_profile(profile_id):
-        """Multi-Dashboard-Feature - wechselt, WELCHES der (genau 2)
-        Dashboard-Profile angezeigt wird, UND wechselt dabei IMMER zum
-        Dashboard-Screen selbst, egal von welchem Screen aus aufgerufen
-        (Burger-Menü-Button "Dashboard 1"/"Dashboard 2" - ein Klick
-        darauf soll das jeweilige Dashboard auch tatsächlich ZEIGEN, nicht
-        nur die Auswahl für später vormerken). Persistiert die Wahl über
-        die debounced request_save() (Optimierungs-Backlog Punkt 3).
-
-        BUGFIX: hier stand vorher "nur neu aufbauen, wenn dashboard_screen
-        bereits sichtbar ist" - das hat genau dann NICHTS getan, wenn man
-        sich gerade auf dem Sensor-Dashboard befand (dashboard_screen ist
-        dann None), man landete beim Klick auf "Dashboard 1"/"Dashboard 2"
-        also weiterhin auf dem Sensor-Dashboard. _switch_to_dashboard()
-        selbst kümmert sich schon korrekt darum, JEDEN aktuell aktiven
-        Screen (Dashboard ODER Sensor-Dashboard) sauber abzubauen, ein
-        Aufrufer muss das also nicht selbst prüfen."""
-        fresh_cfg = config.load()
-        fresh_cfg["screens"]["active_dashboard_id"] = profile_id
-        config.request_save(fresh_cfg)
+    def _switch_dashboard_profile(profile_id, persist=True):
+        """Wechselt das angezeigte Dashboard-Profil und baut den Screen neu
+        auf. persist=True (Tab, Wischen, Burger-Menü): Auswahl wird als
+        "active_dashboard_id" gespeichert (gebündelt über request_save).
+        persist=False (automatischer Wechsel): nur anzeigen, kein Flash-
+        Schreibzugriff alle paar Sekunden."""
+        global _runtime_profile_id
+        if persist:
+            cfg_now = config.load_readonly()
+            if cfg_now["screens"].get("active_dashboard_id") != profile_id:
+                cfg_now["screens"]["active_dashboard_id"] = profile_id
+                config.request_save(cfg_now)
+            _runtime_profile_id = None
+        else:
+            _runtime_profile_id = profile_id
         _switch_to_dashboard()
 
     def _switch_to_dashboard():
@@ -521,6 +537,31 @@ try:
         # Speicher-Check (>23MB frei) nicht dringend, aber billig.
         gc.collect()
         _build_dashboard_screen()
+        _note_dashboard_switch()
+
+    def _on_gesture(e):
+        """Wischen nach links = nächstes, nach rechts = voriges Dashboard.
+        Der Wechsel selbst läuft verzögert in dashboard_switch_task(), nicht
+        hier im Touch-Ereignis (der Neuaufbau löscht die berührte Kachel)."""
+        if not config.load_readonly()["screens"].get("swipe", True):
+            return
+        if burger_menu is not None and burger_menu._overlay is not None:
+            return   # Menü offen - Wischen gehört dem Menü
+        try:
+            indev = lv.indev_active() if hasattr(lv, "indev_active") else lv.indev_get_act()
+            direction = indev.get_gesture_dir()
+        except Exception:
+            return
+        if direction == lv.DIR.LEFT:
+            _request_profile_step(1)
+        elif direction == lv.DIR.RIGHT:
+            _request_profile_step(-1)
+
+    try:
+        from lvgl_safety import lvgl_safe_callback as _safe_cb
+        page.add_event_cb(_safe_cb(label="Wischgeste")(_on_gesture), lv.EVENT.GESTURE, None)
+    except Exception as e:
+        print("Wischgeste nicht verfügbar:", e)
 
     _boot_log("vor _build_dashboard_screen() (Widget-Aufbau)")
     _build_dashboard_screen()
@@ -586,6 +627,7 @@ def _do_reload():
 
     print("Live-Reload: baue Dashboard neu auf...")
     cfg = config.load()
+    _refresh_external_sources()
 
     # Theme/Sprache/Zeitzone VOR dem Neuaufbau anwenden - siehe Kommentar
     # bei der ersten Anwendung beim Boot weiter oben (COLORS/STRINGS werden
@@ -698,6 +740,92 @@ async def load_monitor_task():
             window_start = now
             ticks = lag_sum = lag_max = slow = very_slow = 0
             mem_min = None
+
+
+# ---------------------------------------------------------------------------
+# Dashboard-Wechsel per Wischgeste und automatischer Wechsel
+# ---------------------------------------------------------------------------
+_pending_switch = None          # (profile_id, persist) - abgearbeitet in dashboard_switch_task()
+_last_switch_ms = 0
+
+
+def _shown_profile_id():
+    """id des gerade angezeigten Profils (Tabs, Burger-Menü)."""
+    if _runtime_profile_id:
+        return _runtime_profile_id
+    return config.load_readonly()["screens"].get("active_dashboard_id")
+
+
+def _note_dashboard_switch():
+    global _last_switch_ms
+    _last_switch_ms = time.ticks_ms()
+
+
+def _request_profile_step(step, persist=True):
+    """Nächstes (+1) bzw. voriges (-1) Dashboard vormerken. Beim
+    automatischen Wechsel (persist=False) nur Profile mit "rotate" != False."""
+    global _pending_switch
+    profiles = config.load_readonly()["screens"]["dashboards"]
+    if not persist:
+        profiles = [p for p in profiles if p.get("rotate", True)]
+    ids = [p.get("id") for p in profiles]
+    if len(ids) < 2 and persist:
+        return
+    if not ids:
+        return
+    current = _shown_profile_id()
+    i = ids.index(current) if current in ids else -1
+    target = ids[(i + step) % len(ids)]
+    if target != current:
+        _pending_switch = (target, persist)
+
+
+async def dashboard_switch_task():
+    """Führt vorgemerkte Wechsel aus (Wischgeste, automatischer Wechsel) -
+    außerhalb des Touch-Ereignisses, damit der Neuaufbau keine gerade
+    bearbeitete Kachel löscht."""
+    global _pending_switch
+    while True:
+        if _pending_switch is not None and _HAS_DISPLAY:
+            target, persist = _pending_switch
+            _pending_switch = None
+            try:
+                _switch_dashboard_profile(target, persist=persist)
+            except Exception as e:
+                print("Dashboard-Wechsel fehlgeschlagen:", e)
+        await asyncio.sleep_ms(50)
+
+
+def _inactive_ms():
+    """ms seit der letzten Berührung des Displays oder None (nicht ermittelbar)."""
+    try:
+        disp = lv.display_get_default() if hasattr(lv, "display_get_default") else lv.disp_get_default()
+        return disp.get_inactive_time()
+    except Exception:
+        return None
+
+
+async def dashboard_rotate_task():
+    """Automatischer Wechsel (screens.auto_rotate_s, 0 = aus). Pausiert nach
+    einer Berührung (auto_rotate_pause_s) und bei offenem Burger-Menü."""
+    while True:
+        await asyncio.sleep(1)
+        try:
+            sc = config.load_readonly().get("screens", {})
+            interval_ms = int(sc.get("auto_rotate_s") or 0) * 1000
+            if interval_ms <= 0 or not _HAS_DISPLAY:
+                continue
+            if burger_menu is not None and burger_menu._overlay is not None:
+                continue
+            idle = _inactive_ms()
+            pause_ms = int(sc.get("auto_rotate_pause_s", 60) or 0) * 1000
+            if idle is not None and idle < pause_ms:
+                continue
+            if time.ticks_diff(time.ticks_ms(), _last_switch_ms) >= interval_ms:
+                _note_dashboard_switch()
+                _request_profile_step(1, persist=False)
+        except Exception as e:
+            print("Fehler im automatischen Dashboard-Wechsel:", e)
 
 
 async def reload_watcher_task():
@@ -1233,6 +1361,33 @@ def _update_ext_api_state(idx, data):
     _ext_api[idx] = st
 
 
+def _refresh_external_sources():
+    """Extern 1-5 aus der aktuellen Konfiguration übernehmen - OHNE Neustart.
+    Die Einträge in external_sources_cfg werden in place aktualisiert, damit
+    alle, die die Liste halten (Dashboard, Diagramme, Web-UI), den neuen
+    Stand sehen. Neue Adresse = anderes Gerät: Verlauf und Status dieser
+    Quelle werden geleert. -> True, wenn sich etwas geändert hat."""
+    srcs = (config.load_readonly().get("room_sensor", {}) or {}).get("external_sources") or []
+    changed = False
+    for idx, cur in enumerate(external_sources_cfg):
+        new = srcs[idx] if idx < len(srcs) else {}
+        name = new.get("name") or "Extern %d" % (idx + 1)
+        url = (new.get("base_url") or "").strip()
+        enabled = bool(new.get("enabled"))
+        old_url = (cur.get("base_url") or "").strip()
+        if (cur.get("name"), old_url, bool(cur.get("enabled"))) == (name, url, enabled):
+            continue
+        if old_url != url:
+            external_histories[idx] = TieredHistory(keys=HISTORY_KEYS[:4] + ("pressure_bar",))
+            _ext_api[idx] = None
+        cur["name"] = name
+        cur["base_url"] = url
+        cur["enabled"] = enabled
+        changed = True
+        print("Externe Quelle %d übernommen: %s %s (%s)" % (idx + 1, name, url or "-", "an" if enabled else "aus"))
+    return changed
+
+
 def _api_sensors():
     """Extern 1/2 für /api/data - online/ok/msg wie beim Core2-SensorHub."""
     now = time.ticks_ms()
@@ -1315,8 +1470,6 @@ async def external_sensor_log_task():
     gerade sichtbar ist - analog zu local_sensor_log_task() oben, nur
     eben nicht-blockierend, da hier (anders als beim lokalen I2C-Sensor)
     ein Netzwerk-Request dahinter steckt."""
-    if not _EXTERNAL_SOURCE_IDS:
-        return  # keine externen Quellen konfiguriert - Task beendet sich sofort
     poll_interval_s = room_sensor_cfg["poll_interval_s"]
 
     def _collect_external():
@@ -1346,6 +1499,13 @@ async def external_sensor_log_task():
                 sensor_hub.mark("sensors")   # /api/data: neue Messrunde (seq, Long-Poll)
 
     while True:
+        try:
+            # Geänderte Quellen aus /sensors übernehmen (ohne Neustart); neue
+            # Namen erscheinen nach einem Neuaufbau auch in den Kachel-Titeln.
+            if _refresh_external_sources():
+                _request_reload()
+        except Exception as e:
+            print("Externe Quellen konnten nicht übernommen werden:", e)
         try:
             # 2. Neue Abrufe anstoßen (nicht abwarten!) - nur für
             # Quellen, die sowohl konfiguriert (base_url gesetzt) als
@@ -2100,6 +2260,8 @@ async def main():
     asyncio.create_task(_supervised("config_save_debounce_task", config_save_debounce_task))
     asyncio.create_task(_supervised("dashboard_refresh_task", dashboard_refresh_task))
     asyncio.create_task(_supervised("reload_watcher_task", reload_watcher_task))
+    asyncio.create_task(_supervised("dashboard_switch_task", dashboard_switch_task))
+    asyncio.create_task(_supervised("dashboard_rotate_task", dashboard_rotate_task))
     asyncio.create_task(_supervised("load_monitor_task", load_monitor_task))
     # LAN-Modul (W5500/PoE) - beendet sich sofort, wenn in /system nicht aktiviert
     asyncio.create_task(_supervised("lan_task", net_config.lan_task, config.load_readonly))

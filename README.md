@@ -83,7 +83,8 @@ build_mpy.sh            Precompiles all modules to .mpy and deploys them
 ## Using the device
 
 - **Burger menu** (top left): Wi-Fi status (incl. AP password in access-point mode), brightness slider, and buttons for Dashboard 1–4.
-- **Status bar** (top right): Wi-Fi and battery symbol. Battery percentage and voltage are shown on the web UI's System page.
+- **Status bar**: tabs for Dashboard 1–4 in the middle; on the right a warning symbol while a SensorHub alarm is active, plus Wi-Fi and battery. Battery percentage and voltage are shown on the web UI's System page.
+- **Switching dashboards**: tap a tab, or swipe left/right. Optionally the Tab5 cycles through the dashboards automatically (Dashboard editor → "Dashboard-Wechsel am Tab5"); it pauses after a touch and only shows profiles marked "Beim automatischen Wechsel zeigen". Automatic switching does not write to flash.
 - **Dashboards**: each profile has its own 4×3 grid. Widgets can span up to 4 columns (news, quote, compliments) or 2×2 (charts, notes, noise level, WLED, server status), depending on type.
 
 ## Web UI pages
@@ -151,7 +152,7 @@ The web UI's Sensors page lets you configure up to two additional network sensor
 - Readings are kept in RAM for at most 6 h (every reading of the last hour, older ones as 3-minute averages), available to chart widgets, the air quality tiles (Extern 1/2), the pressure difference widget, the web UI live values, and `/api/all`.
 - Data is kept in RAM only (no SD card logging, no downloads) and is lost on reboot.
 
-Changes to external source settings require a device reboot to take effect.
+Changes to external source settings take effect without a reboot (the Tab5 picks them up within one poll cycle; a changed address starts a fresh history for that source).
 
 ## CM4Stack SensorHub as data source
 

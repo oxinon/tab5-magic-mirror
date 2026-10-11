@@ -76,6 +76,17 @@ siehe Auslastungs-Monitor in Abschnitt 2.
 7. `main()` bleibt in einer Keep-Alive-Schleife, damit `asyncio.run()` nicht
    zurückkehrt.
 
+### Dashboard-Wechsel
+
+Tab in der Statusleiste und Burger-Menü rufen `_switch_dashboard_profile()`
+direkt auf. Wischgeste (`lv.EVENT.GESTURE` auf der Page) und automatischer
+Wechsel (`dashboard_rotate_task`, `screens.auto_rotate_s`) merken den Wechsel
+nur vor (`_pending_switch`); `dashboard_switch_task` führt ihn alle 50 ms
+außerhalb des Touch-Ereignisses aus. Der automatische Wechsel setzt nur
+`_runtime_profile_id` und speichert nichts. `_build_dashboard_screen()` liest
+die Konfiguration aus `config.load_readonly()` (Cache, jede Speicherung
+leert ihn) statt sie bei jedem Wechsel neu vom Flash zu laden.
+
 ### Die laufenden Tasks
 
 | Task | Takt | Zweck |
