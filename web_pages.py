@@ -23,12 +23,6 @@ def _ws():
     """Das (fertig geladene) Modul web_server - erst beim Aufruf nachgeschlagen."""
     return sys.modules["web_server"]
 
-MODE_LABELS = {
-    "auto": "Automatisch (lokal bevorzugt, Fallback remote)",
-    "local_only": "Nur lokal (BME688)",
-    "remote_only": "Nur remote (T-Display-S3)",
-    "both": "Beide gleichzeitig anzeigen",
-}
 IAQ_MODE_LABELS = {
     "fixed": "Fest (einmalig beim Boot kalibrieren)",
     "rolling": "Rollierend (passt sich laufend an)",
@@ -530,19 +524,17 @@ START_MIRROR_BODY = """
 <script>
 window.PAGE_DATA = {snapshotTypes: __SNAPSHOT_TYPES_JSON__};
 </script>
-<script src="/static/start.js?v=6"></script>
+<script src="/static/start.js?v=7"></script>
 """
 
 
 def _build_sensors_body(cfg):
     rs = cfg["room_sensor"]
-    mode = rs.get("mode", "auto")
     iaq_mode = cfg.get("iaq", {}).get("baseline_mode", "fixed")
     offsets = rs.get("offsets", {})
     hub_on = bool(cfg.get("sensor_hub", {}).get("enabled"))
     external_sources = [s for s in rs.get("external_sources", [])[:MAX_EXTERNAL] if s.get("base_url") or hub_on]
 
-    mode_options = "".join(_option(m, mode, label) for m, label in MODE_LABELS.items())
     iaq_mode_options = "".join(_option(m, iaq_mode, label) for m, label in IAQ_MODE_LABELS.items())
 
     # Für jede konfigurierte externe Quelle: eine eigene Chart.js-Farbe
@@ -571,7 +563,6 @@ def _build_sensors_body(cfg):
         ext_fields["__EXT%d_ENABLED_CHECKED__" % i] = "checked" if s.get("enabled") else ""
 
     body = SENSORS_BODY
-    body = body.replace("__MODE_OPTIONS__", mode_options)
     body = body.replace("__IAQ_MODE_OPTIONS__", iaq_mode_options)
     body = body.replace("__OFFSET_TEMP__", str(offsets.get("temp_c", 0.0)))
     body = body.replace("__OFFSET_HUMIDITY__", str(offsets.get("humidity", 0.0)))
@@ -690,12 +681,10 @@ SENSORS_BODY = """
 <div class="card">
   <h2>Tab5-Sensor (BME688)</h2>
   <div class="row">
-    <div><label>Sensor-Modus</label><select id="mode-select">__MODE_OPTIONS__</select></div>
     <div><label>IAQ-Baseline</label><select id="iaq-mode-select">__IAQ_MODE_OPTIONS__</select></div>
   </div>
   <div class="hint">IAQ "Fest": einmalige Kalibrierung aus den ersten Messungen nach dem Boot.
-  "Rollierend": die Baseline passt sich laufend an. "Beide gleichzeitig" (Sensor-Modus) zeigt lokalen
-  und Remote-Sensor nebeneinander.</div>
+  "Rollierend": die Baseline passt sich laufend an.</div>
   <div class="metric-grid" style="margin-top:12px;"><div class="metric"><div class="label">Kalibrierungs-Konfidenz</div>
   <div class="value" id="iaq-confidence">-</div></div></div>
   <h3 class="sub-head">Korrekturwerte</h3>
@@ -770,7 +759,7 @@ SENSORS_BODY = """
 <script>
 window.PAGE_DATA = {externalSources: __EXTERNAL_SOURCES_JSON__};
 </script>
-<script src="/static/sensors.js?v=11"></script>
+<script src="/static/sensors.js?v=12"></script>
 """
 
 
@@ -1512,6 +1501,7 @@ def _dashboard_page_html(cfg, profile_id=None):
     sc = cfg.get("screens", {})
     body = body.replace("__PROFILE_ROTATE__", "checked" if profile.get("rotate", True) else "")
     body = body.replace("__DISP_SWIPE__", "checked" if sc.get("swipe", True) else "")
+    body = body.replace("__DISP_TABS__", "checked" if sc.get("show_tabs", True) else "")
     body = body.replace("__DISP_ROTATE__", str(int(sc.get("auto_rotate_s", 0) or 0)))
     body = body.replace("__DISP_PAUSE__", str(int(sc.get("auto_rotate_pause_s", 60) or 0)))
     return _shell("Dashboard - %s" % profile.get("name", profile_id), body, "dashboard")
@@ -1553,6 +1543,7 @@ DASHBOARD_BODY = r"""
   </div>
   <details class="widget-library display-settings">
     <summary>Dashboard-Wechsel am Tab5 (für alle Dashboards)</summary>
+    <label class="layout-checkbox"><input type="checkbox" id="disp-tabs" __DISP_TABS__>Dashboard-Tabs oben in der Statusleiste anzeigen</label>
     <label class="layout-checkbox"><input type="checkbox" id="disp-swipe" __DISP_SWIPE__>Wischen nach links/rechts wechselt das Dashboard</label>
     <div class="row">
       <div><label>Automatisch wechseln alle (s, 0 = aus)</label>
@@ -1575,7 +1566,7 @@ DASHBOARD_BODY = r"""
 <script>
 window.PAGE_DATA = {cols: __COLS__, rows: __ROWS__, profileId: __PROFILE_ID_JSON__};
 </script>
-<script src="/static/dashboard.js?v=17"></script>
+<script src="/static/dashboard.js?v=18"></script>
 
 """
 
@@ -2026,17 +2017,6 @@ SYSTEM_BODY = """
 </div>
 
 <div class="card">
-  <h2>UIFlow2 starten</h2>
-  <div class="hint">Startet den Tab5 neu und zeigt das UIFlow2-Startmenü der Firmware (Netzwerk-Einrichtung,
-  UIFlow2-Verbindung). Dieses Programm startet danach wieder: Wählst du im Menü "starten/weiter", läuft es
-  gleich an; bleibst du im UIFlow2-Modus, startet es beim nächsten Neustart (Reset-Taste oder Strom aus/an)
-  von selbst. Dieses Web-UI ist im UIFlow2-Modus nicht erreichbar. Wichtig: In UIFlow2 nur RUN benutzen, nicht
-  DOWNLOAD - das würde die Startdatei main.py dieses Programms überschreiben.</div>
-  <button class="secondary" onclick="startUiflowMode()">UIFlow2 starten</button>
-  <div id="uiflow-status" class="save-status"></div>
-</div>
-
-<div class="card">
   <h2>Web-UI-Passwortschutz</h2>
   <div class="hint">Status: <b>__WEB_AUTH_STATE__</b>. Schützt alle Seiten dieses Web-UI
   mit dem Benutzernamen <code>admin</code> und dem hier gesetzten Passwort (HTTP Basic -
@@ -2098,5 +2078,5 @@ SYSTEM_BODY = """
   <div id="system-save-status" class="save-status"></div>
 </div>
 
-<script src="/static/system.js?v=4"></script>
+<script src="/static/system.js?v=5"></script>
 """

@@ -61,7 +61,7 @@ build() {
     cp main.py "$OUT/app_src.py"
     python3 -m mpy_cross -s main.py -o "$OUT/app.mpy" "$OUT/app_src.py"; rm "$OUT/app_src.py"
     if [ -f tools/main_stub.py ]; then
-      cp tools/main_stub.py "$OUT/main.py"     # Startskript mit UIFlow2-Modus (siehe tools/main_stub.py)
+      cp tools/main_stub.py "$OUT/main.py"     # Startskript (siehe tools/main_stub.py)
     else
       printf '# Startskript: der eigentliche Code liegt vorkompiliert in app.mpy (siehe tools/build_mpy.sh)\nimport app\n' > "$OUT/main.py"
     fi

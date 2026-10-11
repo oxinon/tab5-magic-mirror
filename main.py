@@ -91,7 +91,7 @@ _boot_log("Basis-Module importiert")
 # Nacht schlug das nach 15-90 min dauerhaft mit "can't create thread" fehl.
 _boot_log("Thread-Pool: %d Worker" % fetch_worker.start_pool())
 
-from sensors.air_quality import SensorManager, LocalBME688Source, RemoteSensorSource, SensorReading
+from sensors.air_quality import SensorManager, LocalBME688Source, SensorReading
 from sensors.accelerometer import LocalAccelSource
 from sensors.microphone import LocalMicSource, MicReading
 from sensors.noise_bands import BandAnalyzer
@@ -181,7 +181,6 @@ api = api_client.ApiClient(cfg["server"]["base_url"])
 # Siehe api_client.py::ApiClient.enabled - standardmäßig AUS
 # (config.py-Default), da kein separater Magic-Mirror-Server geplant ist.
 api.enabled = cfg["server"].get("enabled", False)
-remote_air = RemoteSensorSource(api)
 # Messtakt des lokalen Sensors (10 s, wie die externen Sensoren) - getrennt vom
 # allgemeinen poll_interval_s (Dashboard/Online-Widgets, 20 s)
 LOCAL_INTERVAL_S = max(5, int(room_sensor_cfg.get("local_interval_s", room_sensor_cfg["poll_interval_s"])))
@@ -191,12 +190,7 @@ local_air = LocalBME688Source(
     sample_interval_s=float(LOCAL_INTERVAL_S),
     offsets=room_sensor_cfg.get("offsets", {}),
 )
-air_sensor_manager = SensorManager(
-    remote_air, local_air,
-    history=None,  # Historie wird zentral im Screen aus allen 3 Quellen gemergt
-    recheck_interval_s=room_sensor_cfg["recheck_local_every_s"],
-    mode=room_sensor_cfg["mode"],
-)
+air_sensor_manager = SensorManager(local_air, history=None)  # Verlauf führt local_sensor_log_task()
 
 # Gerade ANGEZEIGTES Profil, wenn es vom gespeicherten "active_dashboard_id"
 # abweicht (automatischer Wechsel speichert nicht bei jedem Schritt auf den
@@ -473,7 +467,7 @@ try:
             dashboard_tabs=[
                 {"id": p["id"], "name": p.get("name", p["id"])}
                 for p in fresh_cfg["screens"]["dashboards"]
-            ],
+            ] if fresh_cfg["screens"].get("show_tabs", True) else None,
             active_tab_id=active_profile.get("id"),
             on_tab_selected=lambda pid: _switch_dashboard_profile(pid),
         )
@@ -1232,21 +1226,7 @@ async def local_sensor_log_task():
                 if (_air_not_ok_logged_ms is None
                         or time.ticks_diff(now_ms_diag, _air_not_ok_logged_ms) >= 60000):
                     _air_not_ok_logged_ms = now_ms_diag
-                    # AUDIT-FIX (Nutzer-Meldung: Log zeigt "BME688 nicht ok" mit
-                    # Netzwerk-Fehlertexten wie "Server kürzlich nicht erreichbar" -
-                    # das legt fälschlich einen I2C-Fehler nahe). Tatsächliche
-                    # Ursache: room_sensor.mode="auto" lässt AirSensorManager.read()
-                    # automatisch auf die ALTE Remote-Fallback-Quelle (fester
-                    # "Magic-Mirror-Proxy /api/env-sensor", siehe air_quality.py -
-                    # NICHT dasselbe wie Extern 1/2!) ausweichen, sobald der lokale
-                    # BME688 gerade nicht gefunden wird - und genau DIESER Fallback
-                    # schlägt dann fehl, nicht der BME688 selbst. reading.source
-                    # zeigt das jetzt klar an, statt es zu verschleiern.
-                    source = getattr(_latest_air_reading, "source", None)
-                    if source == "local":
-                        label = "BME688 (lokal) nicht ok"
-                    else:
-                        label = "BME688 nicht angeschlossen, Remote-Fallback (source=%r) ebenfalls nicht ok" % source
+                    label = "BME688 (lokal) nicht ok"
                     print("local_sensor_log_task: %s, Lokal-Historie bleibt leer (msg=%r, reading=%r)"
                           % (label, getattr(_latest_air_reading, "msg", None), _latest_air_reading))
 
@@ -1646,39 +1626,16 @@ async def _status_bar_update():
 # ---------------------------------------------------------------------------
 # Web-UI wiring (siehe README.md, Abschnitt "Web-UI wiring")
 # ---------------------------------------------------------------------------
-def _cached_remote_air():
-    """Remote-Sensor (HTTP zum Magic-Mirror-Server) NICHT blockierend: liefert den
-    zuletzt im Hintergrund geholten Wert (siehe fetch_worker.submit_cached)."""
-    reading, _seq = fetch_worker.submit_cached(
-        "air_remote", air_sensor_manager.remote.read, room_sensor_cfg["poll_interval_s"])
-    if reading is None:
-        return SensorReading(source="remote", ok=False, msg="wird geladen...")
-    return reading
-
-
-air_sensor_manager.remote_read_fn = _cached_remote_air
-
-
 def _get_full_state():
     """Zustand fuer die Web-UI (/api/status, alle 4-5s pro offener Seite).
     Liefert AUSSCHLIESSLICH die zuletzt von den Hintergrund-Tasks gemessenen
     Werte. Frueher wurde hier bei JEDEM Aufruf frisch gemessen: BME688
     (Messzyklus mit Heizung, verfaelschte zudem die IAQ-Baseline, die pro
-    Aufruf statt pro Poll-Intervall zaehlt), Mikrofon (bis 0,5s Aufnahme) und
-    - im Modus "both" - der Remote-Sensor per HTTP, alles im Hauptthread."""
-    result = {"air": {}}
+    Aufruf statt pro Poll-Intervall zaehlt) und Mikrofon (bis 0,5s Aufnahme)."""
     primary = _latest_air_reading
-    if air_sensor_manager.mode == "both":
-        if primary is not None and primary.source == "local":
-            local = primary
-        else:
-            local = SensorReading(source="local", ok=False, msg="lokaler Sensor nicht verfügbar")
-        result["air"]["local"] = local.to_json()
-        result["air"]["remote"] = _cached_remote_air().to_json()
-    elif primary is not None:
-        result["air"][primary.source] = primary.to_json()
-    else:
-        result["air"]["local"] = SensorReading(source="local", ok=False, msg="noch keine Messung").to_json()
+    if primary is None:
+        primary = SensorReading(source="local", ok=False, msg="noch keine Messung")
+    result = {"air": {"local": primary.to_json()}}
     result["accel"] = (_latest_accel_reading or accel_source.read()).to_json()
     result["mic"] = (_latest_mic_reading or MicReading(ok=False, msg="noch keine Messung")).to_json()
     return result
@@ -1876,7 +1833,6 @@ def _get_api_all():
 
 
 web_server.get_api_all = _get_api_all
-web_server.set_mode = air_sensor_manager.set_mode
 def _iaq_reset():
     """Kalibrierung neu starten UND die gespeicherte Baseline verwerfen (sonst
     wuerde sie beim naechsten Neustart wieder geladen)."""

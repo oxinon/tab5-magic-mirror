@@ -1,9 +1,5 @@
 """
-Air-Quality Sensor-Abstraktion für den Room-Monitor-Screen.
-
-Zwei mögliche Quellen, eine gemeinsame Schnittstelle:
-  - RemoteSensorSource:  fragt den bestehenden Magic-Mirror-Proxy
-                         (/api/env-sensor) ab (T-Display-S3-Umweltstation).
+Luftsensor des Tab5:
   - LocalBME688Source:   liest ein direkt am Tab5 per I2C angeschlossenes
                          BME688 aus (Grove-Port), über denselben Treiber
                          und dieselbe IAQ-Logik wie das T-Display-S3-
@@ -11,9 +7,7 @@ Zwei mögliche Quellen, eine gemeinsame Schnittstelle:
                          sensors/iaq_tracker.py) - beide Projekte
                          verhalten sich damit identisch.
 
-SensorManager entscheidet je nach `mode` (siehe unten), welche Quelle(n)
-genutzt werden. Screens sprechen nur mit dem Manager, nie direkt mit den
-Sources.
+SensorManager reicht die Messung an Screens/Tasks weiter.
 """
 
 import time
@@ -55,7 +49,7 @@ class SensorReading:
         self.gas_ohm = gas_ohm
         self.iaq_score = iaq_score
         self.iaq_confidence = iaq_confidence
-        self.source = source  # "local" | "remote"
+        self.source = source  # "local"
         self.ok = ok
         self.msg = msg
 
@@ -77,43 +71,6 @@ class SensorReading:
         d["msg"] = self.msg
         d["iaq_confidence"] = self.iaq_confidence
         return d
-
-
-class RemoteSensorSource:
-    """Nutzt den bestehenden Magic-Mirror-Proxy /api/env-sensor."""
-
-    def __init__(self, api_client):
-        self.api_client = api_client  # bestehender api_client.py-Wrapper
-
-    def is_available(self):
-        return True  # Verfügbarkeit ergibt sich erst beim read() (Server erreichbar?)
-
-    def read(self):
-        try:
-            data = self.api_client.get_json("/api/env-sensor")
-        except ValueError:
-            # r.json() fehlgeschlagen ("syntax error in JSON"): der Server antwortet, aber nicht
-            # mit JSON - meist ist unter der Adresse gar keine /api/env-sensor-API vorhanden.
-            return SensorReading(source="remote", ok=False,
-                                  msg="Antwort kein JSON - falsche Server-Adresse?")
-        except Exception as e:
-            return SensorReading(source="remote", ok=False, msg=str(e))
-
-        if not data or not data.get("ok", False):
-            msg = data.get("msg", "unbekannter Fehler") if data else "keine Antwort"
-            return SensorReading(source="remote", ok=False, msg=msg)
-
-        # Feldnamen entsprechen dem /api/status-Schema des T-Display-S3-Projekts
-        return SensorReading(
-            temp_c=data.get("temp_sts35", data.get("temperature")),
-            humidity=data.get("humidity"),
-            pressure_hpa=data.get("pressure"),
-            gas_ohm=data.get("gas"),
-            iaq_score=data.get("iaq_score"),
-            iaq_confidence=data.get("iaq_confidence"),
-            source="remote",
-            ok=True,
-        )
 
 
 class LocalBME688Source:
@@ -303,100 +260,19 @@ class LocalBME688Source:
 
 
 class SensorManager:
-    """
-    mode bestimmt, welche Quelle(n) genutzt werden:
-      - "auto"        : lokal bevorzugt, Fallback remote (bisheriges Verhalten)
-      - "local_only"  : immer lokal, kein Fallback (zeigt ehrlich "nicht
-                        verfügbar", statt heimlich auf remote umzuschalten)
-      - "remote_only" : immer remote, lokaler BME688 wird ignoriert
-      - "both"        : read() liefert weiterhin eine "primäre" Quelle
-                        (wie "auto"), read_all() liefert IMMER beide - für
-                        die Web-UI, die dann z.B. lokal und remote
-                        nebeneinander anzeigen kann (siehe web_server.py)
-    """
+    """Liefert die Messung des eigenen BME688 (Tab5, Grove-Port). Die frühere
+    Fernquelle (T-Display-S3 über den Magic-Mirror-Proxy) und die Sensor-Modi
+    sind entfernt; Screens sprechen weiterhin nur mit dem Manager."""
 
-    MODES = ("auto", "local_only", "remote_only", "both")
-
-    def __init__(self, remote_source, local_source, history=None,
-                 recheck_interval_s=30, mode="auto"):
-        self.remote = remote_source
+    def __init__(self, local_source, history=None):
         self.local = local_source
         self.history = history
-        self.recheck_interval_s = recheck_interval_s
-        self.mode = mode if mode in self.MODES else "auto"
-        # Zeitbasis ist der MONOTONE ticks_ms-Zaehler, NICHT time.time(): beim Boot ist die
-        # RTC noch nicht per NTP gestellt (time.time() ~ Sekunden seit Start) - mit
-        # `time.time() - 0 < 30` wurde die erste Pruefung "ist der lokale Sensor da?"
-        # uebersprungen, und fuer die ersten ~30 s (bis NTP die Uhr auf 2026 springen liess)
-        # kam nur die Fernquelle mit ihren Fehlertexten ("Kein Netzwerk verfuegbar",
-        # "Syntax error in JSON") ins Raumklima-Widget.
-        self._last_check_ms = None
-        self._use_local = False
-        self._local_seen = False       # lokaler Sensor war schon einmal verfuegbar
-        self._local_ok_once = False    # lokaler Sensor hat schon einmal einen gueltigen Wert geliefert
-        self._started_ms = _ticks_ms()
-        # Optional: Funktion ohne Argumente, die die Remote-Messung NICHT
-        # blockierend (aus einem Hintergrund-Cache) liefert. main.py setzt sie -
-        # sonst wuerde jeder remote.read() (HTTP, bis 5s Timeout) den
-        # Hauptthread blockieren (siehe fetch_worker.submit_cached()).
-        self.remote_read_fn = None
-
-    def _remote_read(self):
-        if self.remote_read_fn is not None:
-            return self.remote_read_fn()
-        return self.remote.read()
-
-    def set_mode(self, mode):
-        """Ändert den Modus sofort, ohne Neustart - z.B. aus web_server.py
-        beim Speichern der Einstellungen aufgerufen."""
-        if mode in self.MODES:
-            self.mode = mode
-
-    STARTUP_GRACE_MS = 60000   # so lange zeigt ein noch nie gelesener Sensor "wird initialisiert"
-
-    def _refresh_source_choice(self):
-        now = _ticks_ms()
-        # Solange der lokale Sensor noch nie da war, haeufiger nachsehen (alle 5 s statt 30 s):
-        # er braucht nach dem Boot manchmal einen Moment.
-        interval_s = self.recheck_interval_s if self._local_seen else min(5, self.recheck_interval_s)
-        if self._last_check_ms is not None and _ticks_diff(now, self._last_check_ms) < interval_s * 1000:
-            return
-        self._last_check_ms = now
-        self._use_local = self.local.is_available()
-        if self._use_local:
-            self._local_seen = True
 
     def read(self):
-        """Liefert die 'primäre' Quelle für den aktuellen Modus - das ist
-        es, was Screens wie EnvironmentScreen als eine SensorReading
-        anzeigen. Für "both" siehe zusätzlich read_all()."""
-        if self.mode == "local_only":
-            reading = self.local.read()
-        elif self.mode == "remote_only":
-            reading = self._remote_read()
-        else:  # "auto" oder "both" - gleiches Auswahlverhalten für die Primärquelle
-            self._refresh_source_choice()
-            if self._use_local:
-                reading = self.local.read()
-                if reading.ok:
-                    self._local_ok_once = True
-                else:
-                    reading = self._remote_read()
-            else:
-                reading = self._remote_read()
-            # Startphase: der lokale Sensor hat noch nie einen Wert geliefert und die
-            # Fernquelle liefert nur Fehler (noch kein Netz / Server ohne env-sensor-API):
-            # neutral "wird initialisiert" statt deren Fehlertexte zeigen.
-            if (not reading.ok and not self._local_ok_once
-                    and _ticks_diff(_ticks_ms(), self._started_ms) < self.STARTUP_GRACE_MS):
-                reading = SensorReading(source="local", ok=False, msg="wird initialisiert...")
-
+        reading = self.local.read()
         if reading.ok and self.history is not None:
             self.history.add(reading.as_dict())
         return reading
 
     def read_all(self):
-        """Liefert IMMER beide Quellen als Dict {"local": ..., "remote": ...},
-        unabhängig vom Modus - für die Web-UI im "both"-Modus, aber auch
-        allgemein nützlich zum Vergleichen/Debuggen der beiden Sensoren."""
-        return {"local": self.local.read(), "remote": self._remote_read()}
+        return {"local": self.local.read()}

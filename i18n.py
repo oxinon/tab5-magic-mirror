@@ -38,7 +38,6 @@ DE = {
 
     # Klima-Karte
     "source.local_bme688": "lokal (BME688)",
-    "source.remote_tdisplay": "remote (T-Display-S3)",
     "source.unavailable": "nicht verfügbar: %s",
 
     # Luftqualität
@@ -194,7 +193,6 @@ EN = {
     "card.acceleration": "ACCELERATION",
 
     "source.local_bme688": "local (BME688)",
-    "source.remote_tdisplay": "remote (T-Display-S3)",
     "source.unavailable": "unavailable: %s",
 
     "iaq.calibrating": "calibrating...",

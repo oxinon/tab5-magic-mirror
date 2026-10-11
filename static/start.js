@@ -147,7 +147,7 @@ function refreshMirror() {
   ]).then(([status, haStates, extList, climateExt, snapshot, hub]) => {
     showHubAlarms(hub);
     const air = status.air || {};
-    const primaryAir = (air.local && air.local.ok) ? air.local : air.remote;
+    const primaryAir = air.local;
     tiles.forEach(tile => {
       const type = tile.dataset.type;
       const valueEl = tile.querySelector('.mirror-value');

@@ -108,7 +108,6 @@ Von main.py zu setzen (siehe README.md für ein Wiring-Beispiel):
   get_widget_snapshot - Funktion() -> Dict {widget_id: Roh-Daten} für den
                    Live-Spiegel (Phase B, siehe Docstring der Modulvariable
                    weiter unten)
-  set_mode       - Funktion(mode) -> wirkt sofort auf den SensorManager
   iaq_reset      - Funktion() -> setzt die IAQ-Baseline zurück
   set_sensor_offsets - Funktion(dict) -> aktualisiert BME688-Korrekturfaktoren sofort
   wifi_mgr       - wifi_manager-Modul (oder WifiManager-Instanz) mit
@@ -132,7 +131,7 @@ import fetch_worker
 from web_pages import (
     _dashboard_page_html, _sensors_page_html, _start_page_html, _system_page_html,
     _switches_page_html, _notes_page_html, _get_active_dashboard_widgets,
-    CM4_ALARM_DEFAULTS, MODE_LABELS, IAQ_MODE_LABELS, THEME_LABELS, LANGUAGE_LABELS,
+    CM4_ALARM_DEFAULTS, IAQ_MODE_LABELS, THEME_LABELS, LANGUAGE_LABELS,
     MAX_EXTERNAL, ATOM_NAME_MAX_LEN,
 )
 
@@ -321,7 +320,6 @@ get_external_sensors_state = None
 # Live-Spiegel auf "/" (Phase B) - liest nur, was ohnehin schon für das
 # Tab5-Display abgerufen wurde, kein zusätzlicher Netzwerk-Traffic.
 get_widget_snapshot = None
-set_mode = None
 iaq_reset = None
 set_sensor_offsets = None
 wifi_mgr = None
@@ -521,30 +519,6 @@ def _match_atom_board_by_peer(writer):
         if host and host == peer_ip:
             return i
     return None
-
-
-# UIFlow2-Startmenue (Knopf auf /system): setzt im NVS boot_option = 1 (siehe /flash/boot.py der
-# Firmware: 0 = main.py direkt, 1 = Startmenue + Netzwerk-Einrichtung, 2 = nur Netzwerk) und legt
-# einen Merker an; nach dem Neustart zeigt boot.py das UIFlow2-Startmenue, und das Startskript
-# main.py (siehe tools/main_stub.py) stellt boot_option wieder auf 0 zurueck (einmalig).
-UIFLOW_MARKER = "/flash/uiflow_modus"
-UIFLOW_BOOT_OPTION_MENU = 1
-
-
-def _set_uiflow_boot_option(value):
-    import esp32
-    nvs = esp32.NVS("uiflow")
-    nvs.set_u8("boot_option", value)
-    nvs.commit()
-APP_FILES = ("/flash/app.mpy", "/flash/app.py")   # ohne diese Aufteilung kann main.py nichts ueberspringen
-
-
-def _file_exists(path):
-    try:
-        _os.stat(path)
-        return True
-    except Exception:
-        return False
 
 
 async def _delayed_reboot():
@@ -1389,10 +1363,6 @@ async def _handle_request(reader, writer, request_line):
         elif path == "/save" and method == "POST":
             fields = _parse_qs(body.decode())
             cfg = cfg_load()
-            if fields.get("mode") in MODE_LABELS:
-                cfg["room_sensor"]["mode"] = fields["mode"]
-                if set_mode is not None:
-                    set_mode(fields["mode"])
             if fields.get("iaq_baseline_mode") in IAQ_MODE_LABELS:
                 cfg.setdefault("iaq", {})["baseline_mode"] = fields["iaq_baseline_mode"]
             cfg_save(cfg)
@@ -1622,6 +1592,8 @@ async def _handle_request(reader, writer, request_line):
                 cfg = cfg_load()
                 sc = cfg.setdefault("screens", {})
                 sc["swipe"] = bool(data.get("swipe", True))
+                tabs_before = sc.get("show_tabs", True)
+                sc["show_tabs"] = bool(data.get("show_tabs", True))
 
                 def _secs(v, default, lo):
                     try:
@@ -1632,6 +1604,9 @@ async def _handle_request(reader, writer, request_line):
                 sc["auto_rotate_s"] = _secs(data.get("auto_rotate_s"), 0, 5)
                 sc["auto_rotate_pause_s"] = _secs(data.get("auto_rotate_pause_s"), 60, 0)
                 cfg_save(cfg)
+                # Tabs ein/aus: Statusleiste sofort neu aufbauen (Live-Reload)
+                if request_reload and tabs_before != sc["show_tabs"]:
+                    request_reload()
                 await _send(writer, "200 OK", "application/json", json.dumps({"ok": True}))
 
         elif path == "/dashboard/set-active" and method == "POST":
@@ -1911,32 +1886,6 @@ async def _handle_request(reader, writer, request_line):
                 else:
                     print("ARS-Suche fehlgeschlagen:", res)
             await _send(writer, "200 OK", "application/json", json.dumps({"results": results}))
-
-        elif path == "/system/uiflow-mode" and method == "POST":
-            if not any(_file_exists(f) for f in APP_FILES):
-                await _send(writer, "400 Bad Request", "application/json", json.dumps({
-                    "ok": False, "msg": "Nicht verfügbar: main.py ist nicht in Startskript + app aufgeteilt "
-                                        "(siehe tools/main_stub.py bzw. tools/build_mpy.sh)."}))
-            else:
-                try:
-                    with open(UIFLOW_MARKER, "w") as f:
-                        f.write("1")
-                    try:
-                        _set_uiflow_boot_option(UIFLOW_BOOT_OPTION_MENU)
-                    except Exception:
-                        try:
-                            _os.remove(UIFLOW_MARKER)   # ohne gesetzte boot_option waere der Merker sinnlos
-                        except Exception:
-                            pass
-                        raise
-                except Exception as e:
-                    await _send(writer, "500 Internal Server Error", "application/json",
-                                 json.dumps({"ok": False, "msg": "UIFlow2-Startmenü konnte nicht vorbereitet werden: %s" % e}))
-                else:
-                    print("Web-UI: UIFlow2-Startmenü angefordert - Neustart...")
-                    _close_after(writer)
-                    await _send(writer, "200 OK", "application/json", json.dumps({"ok": True}))
-                    asyncio.create_task(_delayed_reboot())
 
         elif path == "/system/reboot" and method == "POST":
             # Antwort ZUERST verschicken, dann erst neu starten (siehe

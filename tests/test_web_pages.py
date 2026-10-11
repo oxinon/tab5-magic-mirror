@@ -47,11 +47,19 @@ class PagesTest(unittest.TestCase):
         self.assertIn('value="hubplant" selected', html)
         self.assertIn('data-group="plant"', html)
         self.assertIn('id="disp-rotate"', html)
+        self.assertIn('id="disp-tabs" checked', html)
 
     def test_sensors_page(self):
         html = web_server._sensors_page_html(self.cfg)
         self._no_placeholders(html)
         self.assertIn('id="cm4-al-sh-min" value="3"', html)
+        self.assertNotIn('id="mode-select"', html, "Sensor-Modus (Fernquelle) ist entfernt")
+
+    def test_system_page_without_uiflow(self):
+        self.cfg.setdefault("web_ui", {})
+        html = web_server._system_page_html(self.cfg)
+        self._no_placeholders(html)
+        self.assertNotIn("UIFlow2 starten", html)
 
     def test_start_page(self):
         self.cfg["screens"]["active_dashboard_id"] = self.prof["id"]

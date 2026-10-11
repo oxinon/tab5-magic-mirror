@@ -837,6 +837,7 @@ function saveDisplaySettings() {
   fetch('/dashboard/display-settings', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({
+      show_tabs: document.getElementById('disp-tabs').checked,
       swipe: document.getElementById('disp-swipe').checked,
       auto_rotate_s: num('disp-rotate'),
       auto_rotate_pause_s: num('disp-pause'),

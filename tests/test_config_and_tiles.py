@@ -163,3 +163,31 @@ class ChartSourceTest(unittest.TestCase):
 
     def test_unconfigured_external_source_is_empty(self):
         self.assertEqual(self.s._chart_history_rows({"sensor": "ext2", "range_s": 3600}), [])
+
+
+class CleanupTest(unittest.TestCase):
+    """Entfernte Funktionen: T-Display-S3-Fernquelle, Sensor-Modus."""
+
+    def test_old_sensor_mode_keys_dropped(self):
+        cfg = config._merge_defaults({"room_sensor": {"mode": "both", "recheck_local_every_s": 30}}, config.DEFAULTS)
+        config._drop_obsolete_keys(cfg)
+        self.assertNotIn("mode", cfg["room_sensor"])
+        self.assertNotIn("recheck_local_every_s", cfg["room_sensor"])
+        self.assertTrue(cfg["screens"]["show_tabs"])
+
+    def test_sensor_manager_local_only(self):
+        from sensors.air_quality import SensorManager, SensorReading
+        from sensors.history import SensorHistory
+
+        class Local:
+            def read(self):
+                return SensorReading(temp_c=21.5, source="local", ok=True)
+        hist = SensorHistory(max_len=5)
+        m = SensorManager(Local(), history=hist)
+        self.assertEqual(m.read().temp_c, 21.5)
+        self.assertEqual(list(m.read_all()), ["local"])
+        self.assertEqual(len(hist._buf), 1)
+
+    def test_no_remote_source_left(self):
+        import sensors.air_quality as aq
+        self.assertFalse(hasattr(aq, "RemoteSensorSource"))

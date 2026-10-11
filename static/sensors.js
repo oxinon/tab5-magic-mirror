@@ -7,7 +7,7 @@
 const EXTERNAL_SOURCES = PAGE_DATA.externalSources;
 // Farbe steht für die QUELLE (gleiche Zuordnung wie im gemeinsamen Design):
 // Lokal = --s1, Extern 1 = --s2, Extern 2 = --s3.
-const SOURCE_DOT = {local: 'var(--s1)', remote: 'var(--muted)', ext: ['var(--s2)', 'var(--s3)', 'var(--s4)', 'var(--s5)', 'var(--s6)']};
+const SOURCE_DOT = {local: 'var(--s1)', ext: ['var(--s2)', 'var(--s3)', 'var(--s4)', 'var(--s5)', 'var(--s6)']};
 
 function metricHtml(label, value, unit) {
   return '<div class="metric"><div class="label">' + label + '</div><div class="value">' +
@@ -38,7 +38,6 @@ function updateStatus() {
     let html = '';
     const air = s.air || {};
     if (air.local) html += sourceBlockHtml('Lokal (BME688)', air.local, SOURCE_DOT.local);
-    if (air.remote) html += sourceBlockHtml('Remote (T-Display-S3)', air.remote, SOURCE_DOT.remote);
     // Erschütterung als Status-Pill (Symbol + Text, nie nur Farbe).
     let quake = null;
     if (s.accel && s.accel.ok && s.accel.quake) {
@@ -78,11 +77,10 @@ function updateStatus() {
 }
 
 function saveSettings() {
-  const mode = document.getElementById('mode-select').value;
   const iaqMode = document.getElementById('iaq-mode-select').value;
   fetch('/save', {
     method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-    body: 'mode=' + encodeURIComponent(mode) + '&iaq_baseline_mode=' + encodeURIComponent(iaqMode),
+    body: 'iaq_baseline_mode=' + encodeURIComponent(iaqMode),
   }).then(r => r.json()).then(() => {
     const t = 'Gespeichert um ' + new Date().toLocaleTimeString() + ' - wirkt sofort, kein Neustart nötig.';
     ['save-status', 'iaq-save-status'].forEach(id => {

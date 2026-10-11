@@ -102,16 +102,6 @@ function saveSystemSettings() {
   });
 }
 
-function startUiflowMode() {
-  const status = document.getElementById('uiflow-status');
-  if (!confirm('Tab5 neu starten und das UIFlow2-Startmenü zeigen?\n\nDieses Web-UI ist danach evtl. nicht erreichbar. ' +
-               'Zurück: Menü "starten/weiter" wählen oder den Tab5 noch einmal neu starten (Reset oder Strom aus/an).\n' +
-               'In UIFlow2 nur RUN benutzen, nicht DOWNLOAD (überschreibt main.py).')) return;
-  fetch('/system/uiflow-mode', {method: 'POST'}).then(r => r.json()).then(res => {
-    status.textContent = res.ok ? 'Neustart ins UIFlow2-Startmenü ...' : (res.msg || 'Fehler.');
-  }).catch(() => { status.textContent = 'Gerät nicht erreichbar.'; });
-}
-
 function saveWebPassword() {
   const status = document.getElementById('web-password-status');
   const pw = document.getElementById('web-password').value;

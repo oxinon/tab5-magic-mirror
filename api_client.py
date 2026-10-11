@@ -45,8 +45,8 @@ class ApiClient:
     # ohnehin gerade nicht erreichbar ist (z.B. Magic-Mirror-Server aus,
     # falsche IP, oder - wie beobachtet - sogar im ECHTEN Heimnetz einfach
     # nicht erreichbar). Betrifft ALLE Aufrufer dieses Clients gemeinsam
-    # (z.B. alle Magic-Mirror-Widgets + der Remote-Fallback des Luft-
-    # sensors teilen sich eine ApiClient-Instanz, siehe main.py) - das erste
+    # (alle Magic-Mirror-Widgets teilen sich eine ApiClient-Instanz,
+    # siehe main.py) - das erste
     # fehlgeschlagene Widget in einem Zyklus "bezahlt" den Timeout, alle
     # anderen im selben Zyklus schlagen danach sofort fehl statt jeweils
     # erneut 5s zu warten.

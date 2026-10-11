@@ -228,8 +228,7 @@ DEFAULTS = {
     # geteilte api_client.ApiClient-Instanz) - alle anderen früheren
     # Magic-Mirror-Server-Widgets (News, Krypto, Wetter, Aktien, Zitat,
     # Kalender, Warnungen, Luftqualität-Mirror, Elbe-Pegel, EWS, DEFCON)
-    # laufen längst über direkte Abrufe (siehe widget_sources.py) und der
-    # Remote-Fallback des Luftsensors über room_sensor.mode. server_status
+    # laufen längst über direkte Abrufe (siehe widget_sources.py). server_status
     # hat jetzt (Nutzerwunsch) eine EIGENE "base_url" direkt am Widget,
     # wie das Computer-Status-Widget - diese Sektion bleibt nur noch aus
     # Kompatibilitätsgründen (ältere config.json) bestehen, wird aber von
@@ -277,23 +276,11 @@ DEFAULTS = {
         ],
     },
     "room_sensor": {
-        # AUDIT-FIX (Nutzerwunsch): Default von "auto" auf "local_only"
-        # geändert - der alte Remote-Fallback (fester "Magic-Mirror-Proxy
-        # /api/env-sensor", siehe sensors/air_quality.py::RemoteSensorSource -
-        # NICHT dasselbe wie die Extern 1/2-Quellen!) wird nicht genutzt und
-        # war bei fehlendem lokalem BME688 nur eine Quelle für irreführende
-        # Fehlermeldungen ("BME688 nicht ok" mit Netzwerk-Fehlertexten).
-        # WICHTIG: gilt nur für NEUE/zurückgesetzte config.json - auf einem
-        # Gerät mit bereits gespeicherter Einstellung bitte einmalig im
-        # Web-UI (/sensors -> Einstellungen -> Sensor-Modus) umstellen,
-        # _merge_defaults() überschreibt einen vorhandenen Wert nicht.
-        "mode": "local_only",        # "auto" | "local_only" | "remote_only" | "both"
         "poll_interval_s": 20,
         # Messtakt NUR für den lokalen BME688/Mikrofon-Zyklus (local_sensor_log_task)
         # - 10 s wie die Abfrage der externen Sensoren. poll_interval_s oben
         # bleibt der Takt für Dashboard-Refresh/Online-Widgets.
         "local_interval_s": 10,
-        "recheck_local_every_s": 30,   # wie oft neu geprüft wird, ob BME688 inzwischen da ist
         # Korrekturfaktoren für den lokalen BME688, wie im Core2-
         # Referenzprojekt (dort config.py "offsets") - additiv auf den
         # Rohwert, z.B. gegen einen selbst verursachten Eigenwärme-Versatz
@@ -409,6 +396,9 @@ DEFAULTS = {
         # der automatische Wechsel auto_rotate_pause_s Sekunden. Welche
         # Dashboards mitlaufen, steht je Profil im Feld "rotate" (Standard ja).
         "swipe": True,
+        # Dashboard-Tabs mittig in der Statusleiste (Web-UI: Dashboard-Editor
+        # -> "Dashboard-Wechsel am Tab5")
+        "show_tabs": True,
         "auto_rotate_s": 0,
         "auto_rotate_pause_s": 60,
     },
@@ -527,7 +517,8 @@ def _drop_obsolete_keys(cfg):
                 pass
     rs = cfg.get("room_sensor")
     if isinstance(rs, dict):
-        for k in ("sd_log_interval_s", "web_chart_hours", "history_max_points"):
+        # "mode"/"recheck_local_every_s": frühere Fernquelle (T-Display-S3), entfernt
+        for k in ("sd_log_interval_s", "web_chart_hours", "history_max_points", "mode", "recheck_local_every_s"):
             rs.pop(k, None)
 
 

@@ -83,7 +83,7 @@ tests/                  PC-side tests (python3 tests/run_tests.py)
 ## Using the device
 
 - **Burger menu** (top left): Wi-Fi status (incl. AP password in access-point mode), brightness slider, and buttons for Dashboard 1–4.
-- **Status bar**: tabs for Dashboard 1–4 in the middle; on the right a warning symbol while a SensorHub alarm is active, plus Wi-Fi and battery. Battery percentage and voltage are shown on the web UI's System page.
+- **Status bar**: tabs for Dashboard 1–4 in the middle (can be switched off in the Dashboard editor → "Dashboard-Wechsel am Tab5"); on the right a warning symbol while a SensorHub alarm is active, plus Wi-Fi and battery. Battery percentage and voltage are shown on the web UI's System page.
 - **Switching dashboards**: tap a tab, or swipe left/right. Optionally the Tab5 cycles through the dashboards automatically (Dashboard editor → "Dashboard-Wechsel am Tab5"); it pauses after a touch and only shows profiles marked "Beim automatischen Wechsel zeigen". Automatic switching does not write to flash.
 - **Dashboards**: each profile has its own 4×3 grid. Widgets can span up to 4 columns (news, quote, compliments) or 2×2 (charts, notes, noise level, WLED, server status), depending on type.
 
@@ -96,7 +96,7 @@ tests/                  PC-side tests (python3 tests/run_tests.py)
 | `/dashboard` | Layout editor for all four profiles (position, size, on/off, per-widget settings) |
 | `/notes` | Notes/todo list shown by the notes widget |
 | `/switches` | Toggle Atom relays, configure and rename the Atom boards |
-| `/system` | Wi-Fi, network settings (DHCP/static IP, LAN module), access point, password protection, theme/language, WLED devices, memory, battery, load monitor, reboot, UIFlow2 menu |
+| `/system` | Wi-Fi, network settings (DHCP/static IP, LAN module), access point, password protection, theme/language, WLED devices, memory, battery, load monitor, reboot |
 
 ## JSON API
 
@@ -197,10 +197,6 @@ The device is designed to run unattended for long periods:
 - Background fetch results are collected per-consumer, so an active dashboard never intercepts data meant for another background task, such as the external sensor logger.
 - An invalid single BME688 gas measurement only skips the IAQ update for that cycle; temperature, humidity and pressure keep being recorded.
 - If the main event loop ever crashes fatally, the device cleanly disconnects Wi-Fi and reboots itself rather than requiring a manual power cycle.
-
-## Switching to the stock UIFlow2 menu
-
-The System page in the web UI has a button to boot into the stock UIFlow2 startup menu (e.g. to reconfigure Wi-Fi using UIFlow2's own tools, or run UIFlow2 blockly programs). This requires the project to be deployed in precompiled form (`tools/build_mpy.sh`). When active, use only **RUN** from the UIFlow2 menu, never **DOWNLOAD** — DOWNLOAD overwrites `main.py` and will require re-deploying this project. The device automatically returns to running this app on the next boot after leaving the UIFlow2 menu.
 
 ## Microphone test
 
