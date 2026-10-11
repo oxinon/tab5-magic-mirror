@@ -161,6 +161,9 @@ A CM4Stack SensorHub (JSON schema `core2-sensorhub.data/1` at `/api/data`, up to
 - New dashboard tiles (any number, slot selectable): "SensorHub-Klima" (temperature, humidity, pressure, IAQ) and "SensorHub-Luftqualität" (IAQ traffic light).
 - The differential pressure widget can use the hub's own `diff.dp_pa` (source "SensorHub").
 - Further hub tiles (any number, added via "+ SensorHub-Kachel hinzufügen" in the editor): noise level (`noise`), vibration/quake (`motion`), refrigeration plant (`cooling`: HP/LP, T0/Tc, superheat/subcooling, chilled water; up to 2x2), energy meters (`energy`), hub system status (`system`) and the current differential pressure value (`diff`). Tiles show "--" plus the hub's message while a section has no sensor attached.
+- Plant values (noise, high/low pressure, T0/Tc, superheat/subcooling, chilled-water dT, vibration, power) are recorded as source "SensorHub: Anlage" (`hubplant`) for line/bar charts and gauges; the editor only offers the matching metrics for that source.
+- Alarms (Sensors page → CM4 SensorHub → Alarme): hub offline, noise above the hub's alert threshold, vibration alarm, superheat below/above a limit, high pressure above / low pressure below a limit. An active alarm shows a warning symbol in the Tab5 status bar (red = critical, amber = warning), beeps when it starts (optionally again every n minutes) and is listed on the start page and the Sensors page.
+- The start page shows live values for all SensorHub tiles.
 - `/api/cm4-hub-status` returns the last state the Tab5 received.
 
 ## Performance and load monitoring

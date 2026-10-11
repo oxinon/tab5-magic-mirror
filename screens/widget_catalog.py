@@ -249,6 +249,23 @@ CHART_METRICS = {
     "humidity": {"unit": "%", "fmt": "%.0f", "scale": 1},
     "pressure_hpa": {"unit": "hPa", "fmt": "%.0f", "scale": 1},
     "iaq_score": {"unit": "", "fmt": "%.0f", "scale": 1},
+    # Anlagenwerte des CM4-SensorHubs (Quelle "hubplant", siehe cm4_hub.plant_history)
+    "noise_db": {"unit": " dB", "fmt": "%.0f", "scale": 1},
+    "hp_bar": {"unit": " bar", "fmt": "%.1f", "scale": 10},
+    "lp_bar": {"unit": " bar", "fmt": "%.1f", "scale": 10},
+    "t_evap": {"unit": "C", "fmt": "%.1f", "scale": 10},
+    "t_cond": {"unit": "C", "fmt": "%.1f", "scale": 10},
+    "superheat_k": {"unit": " K", "fmt": "%.1f", "scale": 10},
+    "subcooling_k": {"unit": " K", "fmt": "%.1f", "scale": 10},
+    "water_dt_k": {"unit": " K", "fmt": "%.1f", "scale": 10},
+    "deviation_g": {"unit": " g", "fmt": "%.3f", "scale": 1000},
+    "power_w": {"unit": " W", "fmt": "%.0f", "scale": 1},
+}
+# Anzeigenamen der Anlagenwerte (Diagramm-Standardtitel, ASCII fürs Display)
+PLANT_METRIC_NAMES = {
+    "noise_db": "Laerm", "hp_bar": "Hochdruck", "lp_bar": "Niederdruck", "t_evap": "T0",
+    "t_cond": "Tc", "superheat_k": "Ueberhitzung", "subcooling_k": "Unterkuehlung",
+    "water_dt_k": "Wasser dT", "deviation_g": "Erschuetterung", "power_w": "Leistung",
 }
 # Reihenfolge wie im Web-UI-Auswahlfeld (siehe web_server.py).
 CHART_RANGES_S = {
@@ -332,6 +349,10 @@ GAUGE_METRICS = {
     "humidity": {"unit": "%"},
     "pressure_hpa": {"unit": "hPa"},
     "iaq_score": {"unit": ""},
+    "noise_db": {"unit": "dB"}, "hp_bar": {"unit": "bar"}, "lp_bar": {"unit": "bar"},
+    "t_evap": {"unit": "C"}, "t_cond": {"unit": "C"}, "superheat_k": {"unit": "K"},
+    "subcooling_k": {"unit": "K"}, "water_dt_k": {"unit": "K"}, "deviation_g": {"unit": "g"},
+    "power_w": {"unit": "W"},
 }
 # Farben kommen aus dem Farbschema (theme.COLORS, hell/dunkel) - dieselben
 # wie bei den Ampel-Kacheln: gruen = "up", gelb = "amber", rot = "red".
@@ -2349,10 +2370,13 @@ class WidgetCatalogScreen:
 
     def _chart_default_title(self, cfg):
         metric_key = cfg.get("metric")
-        metric_label = STRINGS.get("mm.chart.metric." + str(metric_key), metric_key or "")
+        metric_label = STRINGS.get("mm.chart.metric." + str(metric_key),
+                                   PLANT_METRIC_NAMES.get(metric_key, metric_key or ""))
         source = cfg.get("sensor", "internal")
         hub_slot = cm4_hub.parse_source(source)
-        if hub_slot is not None:
+        if source == cm4_hub.PLANT_SOURCE:
+            source_label = "Hub"
+        elif hub_slot is not None:
             # CM4-SensorHub: Name des Sensors am Hub (z.B. "Inlet")
             source_label = "Hub " + cm4_hub.slot_label(hub_slot)
         else:
@@ -2568,7 +2592,10 @@ class WidgetCatalogScreen:
         source = cfg.get("sensor", "ext1")
         metric = cfg.get("metric", "pressure_bar")
         hub_slot = cm4_hub.parse_source(source)
-        if hub_slot is not None:
+        if source == cm4_hub.PLANT_SOURCE:
+            # Anlagenwerte des Hubs (Lärm, Kälte, Energie, Bewegung)
+            hist = cm4_hub.plant_history
+        elif hub_slot is not None:
             # CM4-SensorHub (siehe cm4_hub.py) - eigener RAM-Verlauf je Slot
             hist = cm4_hub.history(hub_slot) if cm4_hub.reading(hub_slot).get("ok") else None
         elif source == "internal":
@@ -2644,7 +2671,9 @@ class WidgetCatalogScreen:
         source = cfg.get("sensor", "internal")
         seconds = min(cfg.get("range_s") or CHART_RANGES_S["1h"], CHART_RANGES_S["6h"])
         hub_slot = cm4_hub.parse_source(source)
-        if hub_slot is not None:
+        if source == cm4_hub.PLANT_SOURCE:
+            buf = cm4_hub.plant_history._buf
+        elif hub_slot is not None:
             # CM4-SensorHub (siehe cm4_hub.py) - Verlauf wird vom Hub-Task
             # befüllt, unabhängig davon, welches Dashboard sichtbar ist.
             hist = cm4_hub.history(hub_slot)

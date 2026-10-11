@@ -208,6 +208,10 @@ DEFAULTS = {
         "poll_interval_s": 10,
         "timeout_s": 5,
         "offline_after_s": 60,
+        # Alarme (Ton + Warnsymbol in der Statusleiste), siehe cm4_hub.ALARM_DEFAULTS.
+        # Grenzwert 0 = diese Prüfung aus.
+        "alarms": {"beep": True, "repeat_min": 0, "offline": True, "noise": True, "motion": True,
+                   "superheat_min_k": 3.0, "superheat_max_k": 0.0, "hp_max_bar": 0.0, "lp_min_bar": 0.0},
     },
     "general": {
         # Für die Uhr (widgets/clock_widget.py) und den Kalender

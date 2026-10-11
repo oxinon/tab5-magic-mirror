@@ -212,6 +212,10 @@ function loadCm4Hub() {
       ? '<span class="pill ok"><i>✓</i>verbunden</span> <span class="hint">' + escHtml(h.device || '') +
         (h.age_s != null ? ' &middot; vor ' + h.age_s.toFixed(0) + ' s' : '') + '</span>'
       : '<span class="pill warn"><i>!</i>keine Daten</span> <span class="hint">' + escHtml(h.msg || '') + '</span>';
+    // Aktive Alarme (gleiche Prüfung wie das Warnsymbol am Tab5)
+    (h.alarms || []).forEach(a => {
+      html += ' <span class="pill ' + (a.level === 'crit' ? 'bad' : 'warn') + '"><i>!</i>' + escHtml(a.text) + '</span>';
+    });
     (h.sensors || []).forEach((s, i) => {
       html += sourceBlockHtml('Slot ' + s.slot + ': ' + (s.name || '') + (s.model ? ' (' + s.model + ')' : ''),
         s, SOURCE_DOT.ext[i % SOURCE_DOT.ext.length]);
@@ -227,6 +231,11 @@ function loadCm4Hub() {
   }).catch(() => {});
 }
 
+function numVal(id) {
+  const v = parseFloat(document.getElementById(id).value);
+  return isNaN(v) || v < 0 ? 0 : v;
+}
+
 function saveCm4Hub() {
   const poll = parseInt(document.getElementById('cm4-poll').value, 10);
   fetch('/cm4-hub/save', {
@@ -235,6 +244,17 @@ function saveCm4Hub() {
       enabled: document.getElementById('cm4-enabled').checked,
       base_url: document.getElementById('cm4-base-url').value.trim(),
       poll_interval_s: isNaN(poll) ? 10 : poll,
+      alarms: {
+        beep: document.getElementById('cm4-al-beep').checked,
+        offline: document.getElementById('cm4-al-offline').checked,
+        noise: document.getElementById('cm4-al-noise').checked,
+        motion: document.getElementById('cm4-al-motion').checked,
+        superheat_min_k: numVal('cm4-al-sh-min'),
+        superheat_max_k: numVal('cm4-al-sh-max'),
+        hp_max_bar: numVal('cm4-al-hp-max'),
+        lp_min_bar: numVal('cm4-al-lp-min'),
+        repeat_min: numVal('cm4-al-repeat'),
+      },
     }),
   }).then(r => r.json()).then(r => {
     setStatus('cm4-save-status', r.ok ? 'Gespeichert um ' + new Date().toLocaleTimeString() +

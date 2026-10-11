@@ -64,6 +64,7 @@ MAX_BYTES = 48 * 1024           # Beispiel-Antwort: ca. 7 KB
 # ---------------------------------------------------------------------
 cfg_load = None      # -> komplette Konfiguration (config.load_readonly)
 on_update = None     # Callback() nach jeder Runde mit neuen Werten (Hauptthread)
+on_alarm = None      # Callback(liste neuer alarme, settings) bei steigender Flanke (Ton)
 
 STATE = {
     "enabled": False,
@@ -78,12 +79,48 @@ STATE = {
     "sensors": {},           # slot (int) -> normalisierter Sensor-Datensatz
     "diff": None,
     "noise": None, "motion": None, "cooling": None, "energy": None, "system": None,
+    "alarms": [],            # aktive Alarme: [{"key", "text", "level"}], siehe check_alarms()
 }
 
 _histories = {}              # slot -> TieredHistory (erst beim 1. Messwert angelegt)
 _last_keys = {}              # slot -> Kennung der zuletzt aufgezeichneten Messung
 _last_diff_key = [None]
 diff_history = TieredHistory(keys=("dp_pa",))
+
+# Anlagenwerte des Hubs (Lärm, Kälteanlage, Bewegung, Energie) als eigene
+# Quelle "hubplant" für Diagramme und Gauge - ein Eintrag je Abfragerunde,
+# nur mit den Werten, die der Hub gerade liefert.
+PLANT_SOURCE = "hubplant"
+PLANT_KEYS = ("noise_db", "hp_bar", "lp_bar", "t_evap", "t_cond", "superheat_k", "subcooling_k",
+              "water_dt_k", "deviation_g", "power_w")
+plant_history = TieredHistory(keys=PLANT_KEYS)
+
+
+def plant_values(parsed):
+    """Aktuelle Anlagenwerte aus einer ausgewerteten Antwort (nur vorhandene)."""
+    out = {}
+    n = parsed.get("noise") or {}
+    if n.get("present") and n.get("ok"):
+        out["noise_db"] = n.get("db")
+    c = parsed.get("cooling") or {}
+    if c.get("present"):
+        inp = c.get("inputs") or {}
+        for key, name in (("hp", "hp_bar"), ("lp", "lp_bar")):
+            i = inp.get(key) or {}
+            if i.get("ok"):
+                out[name] = i.get("value")
+        for key, name in (("t_evap", "t_evap"), ("t_cond", "t_cond"), ("superheat", "superheat_k"),
+                          ("subcooling", "subcooling_k"), ("water_dt", "water_dt_k")):
+            out[name] = c.get(key)
+    m = parsed.get("motion") or {}
+    if m.get("present"):
+        out["deviation_g"] = m.get("deviation_g")
+    e = parsed.get("energy") or {}
+    if e.get("enabled") and e.get("present"):
+        powers = [x.get("power_w") for x in e.get("meters") or [] if x.get("power_w") is not None]
+        if powers:
+            out["power_w"] = sum(powers)
+    return {k: v for k, v in out.items() if v is not None}
 
 
 # ---------------------------------------------------------------------
@@ -347,6 +384,10 @@ def apply(parsed, ts=None):
             diff_history.add({"dp_pa": diff["dp_pa"]}, ts=ts)
             fresh = True
 
+    plant = plant_values(parsed)
+    if plant:
+        plant_history.add(plant, ts=ts)
+
     STATE["device"] = parsed.get("device")
     STATE["seq"] = parsed.get("seq")
     STATE["sensors"] = parsed["sensors"]
@@ -473,7 +514,10 @@ def status_for_api():
     return {"enabled": STATE["enabled"], "ok": STATE["ok"] and not _stale(),
             "msg": STATE["msg"], "device": STATE["device"], "url": STATE["url"],
             "age_s": age, "errors": STATE["errors"], "sensors": sensors,
-            "diff": STATE["diff"]}
+            "diff": STATE["diff"], "alarms": STATE["alarms"],
+            "alarm_settings": alarm_settings(),
+            # Für die Live-Vorschau der SensorHub-Kacheln auf der Startseite
+            "sections": {k: STATE.get(k) for k in ("noise", "motion", "cooling", "energy", "system")}}
 
 
 # ---------------------------------------------------------------------
@@ -503,6 +547,100 @@ async def poll_once(hc):
     return apply(parsed)
 
 
+# ---------------------------------------------------------------------
+# Alarme (Ton + Warnsymbol in der Statusleiste)
+# ---------------------------------------------------------------------
+ALARM_DEFAULTS = {
+    "beep": True,               # Ton bei neuem Alarm
+    "repeat_min": 0,            # solange aktiv alle n Minuten erneut piepen (0 = nur einmal)
+    "offline": True,            # Hub antwortet nicht mehr
+    "noise": True,              # Lärm >= Alarmschwelle des Hubs
+    "motion": True,             # Erschütterungs-Alarm des Hubs
+    "superheat_min_k": 3.0,     # Überhitzung darunter -> Alarm (0 = aus)
+    "superheat_max_k": 0.0,     # Überhitzung darüber -> Alarm (0 = aus)
+    "hp_max_bar": 0.0,          # Hochdruck darüber -> Alarm (0 = aus)
+    "lp_min_bar": 0.0,          # Niederdruck darunter -> Alarm (0 = aus)
+}
+
+
+def alarm_settings(cfg=None):
+    a = dict(ALARM_DEFAULTS)
+    a.update(hub_cfg(cfg).get("alarms") or {})
+    return a
+
+
+def _f(v):
+    try:
+        return float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def check_alarms(settings=None):
+    """Aktive Alarme aus dem aktuellen Zustand -> [{"key", "text", "level"}].
+    Reine Funktion über STATE (unter CPython testbar). level "crit" = rot."""
+    a = settings or alarm_settings()
+    out = []
+    if not STATE["enabled"]:
+        return out
+    if STATE["last_ok_ms"] is not None and _stale():
+        if a.get("offline"):
+            out.append({"key": "offline", "text": "SensorHub offline", "level": "crit"})
+        return out   # ohne frische Daten keine weiteren Prüfungen
+    n = STATE.get("noise") or {}
+    if a.get("noise") and n.get("ok") and n.get("db") is not None and n.get("alert_db") is not None \
+            and n["db"] >= n["alert_db"]:
+        out.append({"key": "noise", "text": "Lärm %.0f dB" % n["db"], "level": "warn"})
+    m = STATE.get("motion") or {}
+    if a.get("motion") and m.get("present") and (m.get("alarm_active") or m.get("triggered")):
+        out.append({"key": "motion", "text": "Erschütterung", "level": "crit"})
+    c = STATE.get("cooling") or {}
+    if c.get("present"):
+        sh = c.get("superheat")
+        lo, hi = _f(a.get("superheat_min_k")), _f(a.get("superheat_max_k"))
+        if sh is not None and lo > 0 and sh < lo:
+            out.append({"key": "superheat_low", "text": "Überhitzung %.1f K" % sh, "level": "crit"})
+        if sh is not None and hi > 0 and sh > hi:
+            out.append({"key": "superheat_high", "text": "Überhitzung %.1f K" % sh, "level": "warn"})
+        inp = c.get("inputs") or {}
+        hp = (inp.get("hp") or {}).get("value")
+        lp = (inp.get("lp") or {}).get("value")
+        if hp is not None and _f(a.get("hp_max_bar")) > 0 and hp > _f(a.get("hp_max_bar")):
+            out.append({"key": "hp_high", "text": "Hochdruck %.1f bar" % hp, "level": "crit"})
+        if lp is not None and _f(a.get("lp_min_bar")) > 0 and lp < _f(a.get("lp_min_bar")):
+            out.append({"key": "lp_low", "text": "Niederdruck %.1f bar" % lp, "level": "crit"})
+    return out
+
+
+_alarm_since = {}      # key -> ticks_ms des letzten Tons
+
+
+def update_alarms():
+    """Prüft die Alarme, merkt sie in STATE["alarms"] und meldet NEUE (bzw.
+    fällige Erinnerungen) über on_alarm. -> Liste der neu gemeldeten."""
+    a = alarm_settings()
+    active = check_alarms(a)
+    STATE["alarms"] = active
+    now = ticks_ms()
+    repeat_ms = int(_f(a.get("repeat_min")) * 60000)
+    keys = set(x["key"] for x in active)
+    for k in list(_alarm_since):
+        if k not in keys:
+            del _alarm_since[k]      # vorbei -> beim nächsten Mal wieder als neu melden
+    new = []
+    for x in active:
+        last = _alarm_since.get(x["key"])
+        if last is None or (repeat_ms > 0 and ticks_diff(now, last) >= repeat_ms):
+            _alarm_since[x["key"]] = now
+            new.append(x)
+    if new and on_alarm is not None:
+        try:
+            on_alarm(new, a)
+        except Exception as e:
+            print("cm4_hub: Alarm-Meldung fehlgeschlagen:", e)
+    return new
+
+
 async def run():
     """Endlosschleife als uasyncio-Task (main.py startet sie über
     _supervised). Ist der Hub aus, wird nur alle 3 s die Konfiguration
@@ -511,7 +649,8 @@ async def run():
         hc = hub_cfg()
         if not is_enabled():
             if STATE["enabled"]:
-                STATE.update({"enabled": False, "ok": False, "msg": "Aus"})
+                STATE.update({"enabled": False, "ok": False, "msg": "Aus", "alarms": []})
+                _alarm_since.clear()
                 _notify()
             await asyncio.sleep(3)
             continue
@@ -528,6 +667,7 @@ async def run():
         # geändert haben kann - die Kacheln zeigen dann die Meldung.
         # Nach JEDER Runde melden: Lärm/Bewegung/Anlage ändern sich auch
         # ohne neue BME-Messung. Unveränderte Kacheln zeichnen nicht neu.
+        update_alarms()
         _notify(True)
         interval_ms = max(3, int(hc.get("poll_interval_s", 10) or 10)) * 1000
         while ticks_diff(ticks_ms(), t0) < interval_ms:

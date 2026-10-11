@@ -15,6 +15,70 @@ function applyClimate(tile, reading) {
     fmtMetric(reading.humidity, 0, '%') + ' · IAQ ' + fmtMetric(reading.iaq_score, 0, '');
 }
 
+// Kurzfassung einer SensorHub-Kachel für die Live-Vorschau (gleiche Werte
+// wie am Tab5, siehe screens/dashboard.py::_hub_tile_lines)
+function hubTileText(type, hub) {
+  if (!hub || !hub.enabled) return 'SensorHub aus';
+  if (!hub.ok) return 'SensorHub offline';
+  const sec = hub.sections || {};
+  const f = (v, n, u) => v == null ? '--' : Number(v).toFixed(n) + (u || '');
+  if (type === 'hub_noise') {
+    const n = sec.noise || {};
+    if (!n.present || !n.ok) return n.msg || 'kein Mikrofon am Hub';
+    return f(n.db, 0, ' dB') + ' · Spitze ' + f(n.peak_db, 0, ' dB') + ' · Leq ' + f(n.leq, 0, ' dB');
+  }
+  if (type === 'hub_motion') {
+    const m = sec.motion || {};
+    if (!m.present) return 'kein Beschleunigungssensor am Hub';
+    return ((m.alarm_active || m.triggered) ? 'ALARM' : 'ruhig') + ' · ' + f(m.deviation_g, 3, ' g') +
+      ' · STA/LTA ' + f(m.ratio, 1) + '/' + f(m.trigger_ratio, 1);
+  }
+  if (type === 'hub_cooling') {
+    const c = sec.cooling || {};
+    if (!c.present) return 'keine Messwerte der Kälteanlage';
+    const inp = c.inputs || {};
+    const v = (k, n) => (inp[k] && inp[k].ok) ? f(inp[k].value, n) : '--';
+    return 'HD ' + v('hp', 1) + ' / ND ' + v('lp', 1) + ' bar · SH ' + f(c.superheat, 1, ' K') +
+      ' · SC ' + f(c.subcooling, 1, ' K');
+  }
+  if (type === 'hub_energy') {
+    const e = sec.energy || {};
+    if (!e.enabled || !e.present || !(e.meters || []).length) return e.msg || 'kein Energiezähler';
+    const total = e.meters.reduce((a, m) => a + (m.power_w || 0), 0);
+    const kwh = e.meters.length === 1 && e.meters[0].energy_kwh != null ? ' · ' + f(e.meters[0].energy_kwh, 1, ' kWh') : '';
+    return f(total, 0, ' W') + kwh;
+  }
+  if (type === 'hub_system') {
+    const y = sec.system || {};
+    const up = y.uptime_s == null ? '--' : (y.uptime_s < 3600 ? Math.floor(y.uptime_s / 60) + ' min' :
+      Math.floor(y.uptime_s / 3600) + ' h');
+    return 'online · CPU ' + f(y.cpu_temp_c, 1, ' °C') + ' · Laufzeit ' + up + ' · ' + (y.ip || '');
+  }
+  if (type === 'hub_diff') {
+    const d = hub.diff || {};
+    if (!d.ok) return d.msg || 'kein Differenzdruck';
+    return (d.dp_pa >= 0 ? '+' : '') + f(d.dp_pa, 1, ' Pa') + ' (' + (d.a || '?') + ' - ' + (d.b || '?') + ')';
+  }
+  return '';
+}
+
+// Aktive SensorHub-Alarme als Zeile über der Vorschau
+function showHubAlarms(hub) {
+  const grid = document.querySelector('.mirror-grid');
+  if (!grid) return;
+  let box = document.getElementById('mirror-alarms');
+  const alarms = (hub && hub.enabled && hub.alarms) || [];
+  if (!alarms.length) { if (box) box.remove(); return; }
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'mirror-alarms';
+    box.className = 'mirror-alarms';
+    grid.parentNode.insertBefore(box, grid);
+  }
+  box.innerHTML = alarms.map(a => '<span class="pill ' + (a.level === 'crit' ? 'bad' : 'warn') + '"><i>!</i>' +
+    escHtml(a.text) + '</span>').join(' ');
+}
+
 function listHtml(items) {
   if (!items || !items.length) return '<span class="hint">keine Einträge</span>';
   return '<ul>' + items.map(i => '<li>' + escHtml(i) + '</li>').join('') + '</ul>';
@@ -81,6 +145,7 @@ function refreshMirror() {
     fetch('/api/widget-snapshot').then(r => r.json()).catch(() => ({})),
     fetch('/api/cm4-hub-status').then(r => r.json()).catch(() => ({})),
   ]).then(([status, haStates, extList, climateExt, snapshot, hub]) => {
+    showHubAlarms(hub);
     const air = status.air || {};
     const primaryAir = (air.local && air.local.ok) ? air.local : air.remote;
     tiles.forEach(tile => {
@@ -116,6 +181,8 @@ function refreshMirror() {
           (status.accel.quake && status.accel.quake.triggered ? ' · Erschütterung!' : ' · ruhig') : '';
         applyClimate(valueEl, primaryAir);
         if (valueEl.textContent !== 'nicht verfügbar') valueEl.textContent += quakeTxt;
+      } else if (type.indexOf('hub_') === 0) {
+        valueEl.textContent = hubTileText(type, hub);
       } else if (type === 'ha_entity' || type === 'ha_switch') {
         // ha_switch ist seit Phase C (siehe HANDOFF.md) nur noch Home
         // Assistant - Atom-Relais laufen über "relay_pair" (siehe unten).

@@ -483,10 +483,34 @@ GAUGE_METRIC_LABELS = {
     "pressure_bar": "Druck (bar)", "temp_c": "Temperatur", "humidity": "Luftfeuchtigkeit",
     "pressure_hpa": "Luftdruck (hPa)", "iaq_score": "Gas- bzw. Luftqualität",
 }
+# Anlagenwerte des CM4-SensorHubs (Quelle "hubplant", siehe cm4_hub.PLANT_KEYS)
+PLANT_SOURCE = "hubplant"
+PLANT_METRIC_LABELS = {
+    "noise_db": "Lärmpegel (dB)", "hp_bar": "Hochdruck (bar)", "lp_bar": "Niederdruck (bar)",
+    "t_evap": "Verdampfung T0 (°C)", "t_cond": "Verflüssigung Tc (°C)",
+    "superheat_k": "Überhitzung (K)", "subcooling_k": "Unterkühlung (K)",
+    "water_dt_k": "Kaltwasser dT (K)", "deviation_g": "Erschütterung (g)", "power_w": "Leistung (W)",
+}
+
+
+def _metric_options(base_labels, selected):
+    """Messgrößen-Auswahl mit zwei Gruppen: BME-Werte und Anlagenwerte des
+    Hubs. dashboard.js blendet je nach gewählter Quelle die passende ein."""
+    return (
+        '<optgroup label="Messwerte" data-group="bme">%s</optgroup>'
+        '<optgroup label="SensorHub-Anlage" data-group="plant">%s</optgroup>'
+    ) % ("".join(_option(k, selected, v) for k, v in base_labels.items()),
+         "".join(_option(k, selected, v) for k, v in PLANT_METRIC_LABELS.items()))
+
+
 GAUGE_COLOR_LABELS = {"blue": "Blau", "red": "Rot", "yellow": "Amber", "green": "Grün"}
 CHART_SENSOR_LABELS = {"internal": "Intern", "ext1": "Extern 1", "ext2": "Extern 2",
                        "ext3": "Extern 3", "ext4": "Extern 4", "ext5": "Extern 5"}
 HUB_SOURCE_PREFIX = "hub"
+# Gleiche Werte wie cm4_hub.ALARM_DEFAULTS (dupliziert: web_server.py importiert
+# keine Geräte-Module direkt, cm4_hub kann beim Seitenaufbau fehlen)
+CM4_ALARM_DEFAULTS = {"beep": True, "repeat_min": 0.0, "offline": True, "noise": True, "motion": True,
+                      "superheat_min_k": 3.0, "superheat_max_k": 0.0, "hp_max_bar": 0.0, "lp_min_bar": 0.0}
 
 
 def _hub_configured():
@@ -520,7 +544,8 @@ def _chart_sensor_labels(current=None):
     Hub-Sensor nutzt)."""
     labels = dict(CHART_SENSOR_LABELS)
     if _hub_configured() or (current and str(current).startswith(HUB_SOURCE_PREFIX)):
-        labels.update(_hub_sensor_labels(current))
+        labels.update(_hub_sensor_labels(None if current == PLANT_SOURCE else current))
+        labels[PLANT_SOURCE] = "SensorHub: Anlage (Lärm, Kälte, Energie)"
     return labels
 
 
@@ -780,7 +805,7 @@ PAGE_SHELL = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__TITLE__</title>
 __CHART_JS_TAG__
-<link rel="stylesheet" href="/static/style.css?v=11">
+<link rel="stylesheet" href="/static/style.css?v=13">
 </head>
 <body>
 <div class="wrap">
@@ -935,7 +960,7 @@ def _mirror_grid_html(cfg):
             labels = w.get("labels") or ["Relais 1", "Relais 2"]
             content = '<div class="mirror-value" data-relay="1">%s: lädt...</div><div class="mirror-value" data-relay="2">%s: lädt...</div>' % (
                 _esc(labels[0] if len(labels) > 0 else "Relais 1"), _esc(labels[1] if len(labels) > 1 else "Relais 2"))
-        elif wtype in MIRROR_DIRECT_TYPES or wtype in SNAPSHOT_TYPES or is_ha:
+        elif wtype in MIRROR_DIRECT_TYPES or wtype in SNAPSHOT_TYPES or is_ha or wtype in HUB_WIDGET_TYPES:
             content = '<div class="mirror-value">lädt...</div>'
         else:
             content = '<div class="mirror-value hint">Live-Vorschau für diesen Typ noch nicht verdrahtet - siehe Tab5.</div>'
@@ -983,7 +1008,7 @@ START_MIRROR_BODY = """
 <script>
 window.PAGE_DATA = {snapshotTypes: __SNAPSHOT_TYPES_JSON__};
 </script>
-<script src="/static/start.js?v=5"></script>
+<script src="/static/start.js?v=6"></script>
 """
 
 
@@ -1034,6 +1059,13 @@ def _build_sensors_body(cfg):
     body = body.replace("__CM4_ENABLED_CHECKED__", "checked" if hc.get("enabled") else "")
     body = body.replace("__CM4_BASE_URL__", _esc(hc.get("base_url") or ""))
     body = body.replace("__CM4_POLL__", str(hc.get("poll_interval_s", 10)))
+    al = dict(CM4_ALARM_DEFAULTS)
+    al.update(hc.get("alarms") or {})
+    for key, ph in (("beep", "BEEP"), ("offline", "OFFLINE"), ("noise", "NOISE"), ("motion", "MOTION")):
+        body = body.replace("__CM4_AL_%s__" % ph, "checked" if al.get(key) else "")
+    for key, ph in (("superheat_min_k", "SH_MIN"), ("superheat_max_k", "SH_MAX"), ("hp_max_bar", "HP_MAX"),
+                    ("lp_min_bar", "LP_MIN"), ("repeat_min", "REPEAT")):
+        body = body.replace("__CM4_AL_%s__" % ph, "%g" % float(al.get(key) or 0))
     for placeholder, value in ext_fields.items():
         body = body.replace(placeholder, value)
     return body
@@ -1111,6 +1143,23 @@ SENSORS_BODY = """
   </div>
   <div class="hint">Nur die Adresse eingetragen: abgefragt wird <code>&lt;Adresse&gt;/api/data</code>.
   Den aktuellen Stand siehst du oben bei den Live-Werten.</div>
+
+  <h3 class="sub-head">Alarme</h3>
+  <div class="hint">Ein aktiver Alarm zeigt in der Statusleiste des Tab5 ein Warnsymbol (rot = kritisch,
+  amber = Warnung) und piept beim Auftreten. Grenzwert 0 = diese Prüfung aus.</div>
+  <div class="check-row">
+    <label class="layout-checkbox"><input type="checkbox" id="cm4-al-beep" __CM4_AL_BEEP__>Ton</label>
+    <label class="layout-checkbox"><input type="checkbox" id="cm4-al-offline" __CM4_AL_OFFLINE__>Hub offline</label>
+    <label class="layout-checkbox"><input type="checkbox" id="cm4-al-noise" __CM4_AL_NOISE__>Lärm über Alarmschwelle des Hubs</label>
+    <label class="layout-checkbox"><input type="checkbox" id="cm4-al-motion" __CM4_AL_MOTION__>Erschütterung</label>
+  </div>
+  <div class="row">
+    <div><label>Überhitzung min. (K)</label><input type="number" step="0.1" min="0" id="cm4-al-sh-min" value="__CM4_AL_SH_MIN__"></div>
+    <div><label>Überhitzung max. (K)</label><input type="number" step="0.1" min="0" id="cm4-al-sh-max" value="__CM4_AL_SH_MAX__"></div>
+    <div><label>Hochdruck max. (bar)</label><input type="number" step="0.1" min="0" id="cm4-al-hp-max" value="__CM4_AL_HP_MAX__"></div>
+    <div><label>Niederdruck min. (bar)</label><input type="number" step="0.1" min="0" id="cm4-al-lp-min" value="__CM4_AL_LP_MIN__"></div>
+    <div><label>Erinnern alle (min, 0 = nur einmal)</label><input type="number" step="1" min="0" id="cm4-al-repeat" value="__CM4_AL_REPEAT__"></div>
+  </div>
   <button onclick="saveCm4Hub()">Speichern</button>
   <div id="cm4-save-status" class="save-status"></div>
 </div>
@@ -1199,7 +1248,7 @@ SENSORS_BODY = """
 <script>
 window.PAGE_DATA = {externalSources: __EXTERNAL_SOURCES_JSON__};
 </script>
-<script src="/static/sensors.js?v=10"></script>
+<script src="/static/sensors.js?v=11"></script>
 """
 
 
@@ -1410,7 +1459,7 @@ def _widget_details_html(w):
     if wtype in ("bar_chart", "line_chart"):
         sensor_options = "".join(_option(k, w.get("sensor", "internal"), v)
                                  for k, v in _chart_sensor_labels(w.get("sensor")).items())
-        metric_options = "".join(_option(k, w.get("metric", "temp_c"), v) for k, v in CHART_METRIC_LABELS.items())
+        metric_options = _metric_options(CHART_METRIC_LABELS, w.get("metric", "temp_c"))
         range_options = "".join(
             '<option value="%d" %s>%s</option>' % (
                 seconds, "selected" if w.get("range_s", 3600) == seconds else "", label)
@@ -1420,7 +1469,7 @@ def _widget_details_html(w):
             '<details class="widget-details" open>'
             '<summary>Sensor, Messgröße &amp; Zeitraum</summary>'
             '<div class="row">'
-            '<div><label>Sensor</label><select class="f-chart-sensor">%s</select></div>'
+            '<div><label>Sensor</label><select class="f-chart-sensor" onchange="chartSensorChanged(this)">%s</select></div>'
             '<div><label>Messgröße</label><select class="f-chart-metric">%s</select></div>'
             '<div><label>Zeitraum</label><select class="f-chart-range">%s</select></div>'
             '</div>'
@@ -1435,7 +1484,7 @@ def _widget_details_html(w):
     if wtype == "gauge":
         sensor_options = "".join(_option(k, w.get("sensor", "ext1"), v)
                                  for k, v in _chart_sensor_labels(w.get("sensor")).items())
-        metric_options = "".join(_option(k, w.get("metric", "pressure_bar"), v) for k, v in GAUGE_METRIC_LABELS.items())
+        metric_options = _metric_options(GAUGE_METRIC_LABELS, w.get("metric", "pressure_bar"))
         low_options = "".join(_option(k, w.get("low_color", "blue"), v) for k, v in GAUGE_COLOR_LABELS.items())
         high_options = "".join(_option(k, w.get("high_color", "red"), v) for k, v in GAUGE_COLOR_LABELS.items())
 
@@ -1453,7 +1502,7 @@ def _widget_details_html(w):
             '<details class="widget-details" open>'
             '<summary>Sensor, Messgröße, Skala &amp; Farben</summary>'
             '<div class="row">'
-            '<div><label>Sensor</label><select class="f-chart-sensor">%s</select></div>'
+            '<div><label>Sensor</label><select class="f-chart-sensor" onchange="chartSensorChanged(this)">%s</select></div>'
             '<div><label>Messgröße</label><select class="f-chart-metric">%s</select></div>'
             '<div><label>Nachkommastellen</label><input type="number" class="f-gauge-decimals" min="0" max="3" step="1" value="%s"></div>'
             '</div>'
@@ -1981,7 +2030,7 @@ DASHBOARD_BODY = r"""
 <script>
 window.PAGE_DATA = {cols: __COLS__, rows: __ROWS__, profileId: __PROFILE_ID_JSON__};
 </script>
-<script src="/static/dashboard.js?v=14"></script>
+<script src="/static/dashboard.js?v=15"></script>
 
 """
 
@@ -3725,6 +3774,21 @@ async def _handle_request(reader, writer, request_line):
                     hc["poll_interval_s"] = max(3, min(300, int(data.get("poll_interval_s") or 10)))
                 except (TypeError, ValueError):
                     hc["poll_interval_s"] = 10
+                if isinstance(data.get("alarms"), dict):
+                    al = dict(CM4_ALARM_DEFAULTS)
+                    al.update(hc.get("alarms") or {})
+                    for key, default in CM4_ALARM_DEFAULTS.items():
+                        if key not in data["alarms"]:
+                            continue
+                        v = data["alarms"][key]
+                        if isinstance(default, bool):
+                            al[key] = bool(v)
+                        else:
+                            try:
+                                al[key] = max(0.0, min(1000.0, float(v or 0)))
+                            except (TypeError, ValueError):
+                                pass
+                    hc["alarms"] = al
                 cfg_save(cfg)
                 await _send(writer, "200 OK", "application/json", json.dumps({"ok": True}))
 

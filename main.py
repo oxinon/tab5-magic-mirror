@@ -1464,6 +1464,7 @@ async def status_bar_task(wifi_mode):
 
 
 async def _status_bar_update():
+    _show_hub_alarms()
     if dashboard_screen is not None:
         status_bar = dashboard_screen.status_bar
         status_bar.set_wifi_connected(wifi_manager.sta_connected() or net_config.lan_connected())
@@ -1788,9 +1789,30 @@ def _on_cm4_hub_update():
     refresh = getattr(screen, "refresh_hub_widgets", None) if screen is not None else None
     if refresh is not None:
         refresh()
+    _show_hub_alarms()
+
+
+def _show_hub_alarms():
+    """Warnsymbol in der Statusleiste (auch aus _status_bar_update(), damit
+    es nach einem Dashboard-Wechsel sofort wieder da ist)."""
+    screen = globals().get("dashboard_screen")
+    bar = getattr(screen, "status_bar", None) if screen is not None else None
+    if bar is None or not hasattr(bar, "set_alarm"):
+        return
+    alarms = cm4_hub.STATE.get("alarms") or []
+    bar.set_alarm(len(alarms), any(a.get("level") == "crit" for a in alarms))
+
+
+def _on_cm4_hub_alarm(new_alarms, settings):
+    """Neuer SensorHub-Alarm (steigende Flanke bzw. Erinnerung): Ton über
+    denselben Weg wie der Erschütterungs-Alarm (_play_alarm)."""
+    print("SensorHub-Alarm:", ", ".join(a["text"] for a in new_alarms))
+    if settings.get("beep", True) and not _alarm_playing:
+        asyncio.create_task(_play_alarm({"alarm_beep": True}))
 
 
 cm4_hub.on_update = _on_cm4_hub_update
+cm4_hub.on_alarm = _on_cm4_hub_alarm
 web_server.cm4_hub = cm4_hub
 api_data.get_noise = lambda: _noise_api
 api_data.get_motion = _motion_for_api

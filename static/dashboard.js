@@ -341,6 +341,8 @@ function wireBlock(block) {
   wirePositionGrid(row);
   wireGeoSearch(block);
   wireAgsSearch(block);
+  const chartSensor = block.querySelector('.f-chart-sensor');
+  if (chartSensor) chartSensorChanged(chartSensor);
   const cb = row.querySelector('.enabled-cb');
   cb.addEventListener('change', () => moveOnToggle(block, cb.checked));
   recomputeSpanOptions(row);
@@ -457,6 +459,24 @@ function renderPreview() {
   const warn = document.getElementById('preview-warning');
   const n = tiles.filter(t => t.conflict).length;
   if (warn) warn.textContent = n ? '- ' + n + ' Kacheln liegen übereinander - bitte eine verschieben oder ausschalten' : '';
+}
+
+// Diagramm/Gauge: bei Quelle "SensorHub: Anlage" nur die Anlagenwerte als
+// Messgröße anbieten, sonst nur die BME-Werte
+function chartSensorChanged(sel) {
+  const block = sel.closest('.widget-details') || sel.closest('.widget-block');
+  const metric = block && block.querySelector('.f-chart-metric');
+  if (!metric) return;
+  const plant = sel.value === 'hubplant';
+  let firstVisible = null;
+  metric.querySelectorAll('optgroup').forEach(og => {
+    const show = (og.dataset.group === 'plant') === plant;
+    og.hidden = !show;
+    og.disabled = !show;
+    if (show && !firstVisible) firstVisible = og.querySelector('option');
+  });
+  const cur = metric.options[metric.selectedIndex];
+  if ((!cur || cur.parentElement.disabled) && firstVisible) metric.value = firstVisible.value;
 }
 
 // Klima: Adressfeld nur bei Quelle "Anderes Gerät"

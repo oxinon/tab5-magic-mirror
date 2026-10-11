@@ -145,6 +145,15 @@ class StatusBar:
                 on_menu_pressed()
             self.menu_btn.add_event_cb(_on_menu_click, lv.EVENT.CLICKED, None)
 
+        # Alarm-Symbol (CM4 SensorHub, siehe cm4_hub.check_alarms) - links vom
+        # WLAN-Symbol, nur sichtbar, solange ein Alarm aktiv ist. Rot bei
+        # kritischen, amber bei Warnungen; daneben die Anzahl bei mehreren.
+        self.alarm_icon = lv.label(self.bar)
+        self.alarm_icon.set_style_text_font(lv.font_montserrat_16, 0)
+        self.alarm_icon.set_pos(1080, 20)
+        self.alarm_icon.add_flag(lv.obj.FLAG.HIDDEN)
+        self._alarm_state = None
+
         # WLAN-Icon (oben rechts, links vom Akku)
         self.wifi_icon = lv.label(self.bar)
         self.wifi_icon.set_style_text_font(lv.font_montserrat_16, 0)
@@ -241,6 +250,20 @@ class StatusBar:
             self._tab_switching = True
             on_tab_selected(profile_id)
         return _handler
+
+    def set_alarm(self, count, critical=False):
+        """count: Anzahl aktiver Alarme (0 = Symbol aus)."""
+        state = (count, bool(critical))
+        if state == self._alarm_state:
+            return
+        self._alarm_state = state
+        if not count:
+            self.alarm_icon.add_flag(lv.obj.FLAG.HIDDEN)
+            return
+        text = lv.SYMBOL.WARNING if count == 1 else "%s %d" % (lv.SYMBOL.WARNING, count)
+        self.alarm_icon.set_text(text)
+        self.alarm_icon.set_style_text_color(_hex(COLORS["red" if critical else "amber"]), 0)
+        self.alarm_icon.remove_flag(lv.obj.FLAG.HIDDEN)
 
     def set_wifi_connected(self, connected):
         color = COLORS["fg"] if connected else COLORS["fg_faint"]

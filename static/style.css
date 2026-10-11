@@ -304,3 +304,6 @@ table.ext-table td.ext-on input { width:auto; margin:0; accent-color:var(--accen
   table.ext-table tr { display:grid; grid-template-columns:20px 1fr 36px; gap:4px; margin-bottom:8px; }
   table.ext-table td:nth-child(3) { grid-column:2 / span 1; grid-row:2; }
 }
+.check-row { display:flex; flex-wrap:wrap; gap:6px 18px; margin:8px 0 4px; }
+.check-row .layout-checkbox { margin:0; }
+.mirror-alarms { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px; }

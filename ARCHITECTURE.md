@@ -340,6 +340,13 @@ stehen als `cm4_hub.section(...)` für die SensorHub-Kacheln bereit
 (`screens/dashboard.py::_hub_tile_lines()`); nach jeder Runde ruft der Task
 `DashboardScreen.refresh_hub_widgets()` auf.
 
+Zusätzlich: `plant_history` (Quelle `hubplant`) mit den Anlagenwerten je
+Runde für Diagramme und Gauge, und `update_alarms()` nach jeder Runde.
+`check_alarms()` ist eine reine Funktion über `STATE` und
+`config.cm4_hub.alarms`; neue Alarme (steigende Flanke bzw. Erinnerung nach
+`repeat_min`) meldet `on_alarm` an main.py (Ton über `_play_alarm`), das
+Warnsymbol setzt `StatusBar.set_alarm()` aus `_show_hub_alarms()`.
+
 ---
 
 ## 6. Netzwerk & Widerstandsfähigkeit
