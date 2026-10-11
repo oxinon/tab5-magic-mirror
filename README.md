@@ -29,30 +29,28 @@ A customizable "magic mirror" style dashboard for the [M5Stack Tab5](https://doc
 ## Getting started
 
 1. Flash your Tab5 with UIFlow2 firmware (v2.5.3 or newer recommended).
-2. Copy the project files to the device's `/flash` filesystem. `copy_to_tab5.sh` automates this via [`mpremote`](https://docs.micropython.org/en/latest/reference/mpremote.html):
+2. Install the tools once: `pip install mpremote "mpy-cross==1.27.0.post2"`.
+3. Put the device into a stable state (`mpremote connect /dev/ttyACM0`, Ctrl-C, then leave with Ctrl-]) and deploy everything with one command:
    ```bash
-   ./copy_to_tab5.sh /dev/ttyACM0
+   sh deploy.sh /dev/ttyACM0            # compile, upload code + web files, remove obsolete files
+   sh deploy.sh /dev/ttyACM0 --web      # only the web UI files (static/)
+   sh deploy.sh /dev/ttyACM0 --dry-run  # show what would happen
    ```
-3. Reboot the device. On first boot it starts in Wi-Fi access-point mode (`Tab5-Setup`, a random per-device password shown in the on-screen menu) so you can connect it to your Wi-Fi network from the web UI.
-4. Open the device's IP address in a browser to configure widgets, dashboards, and sensors.
+   `deploy.sh` precompiles all modules to `.mpy` (faster boot, less RAM; `main.py` becomes a thin stub plus `app.mpy`), removes stale `.py` copies of compiled modules, uploads every file in `static/`, and deletes files that no longer exist in the project. It never touches `config.json`, logos or notes. `copy_to_tab5.sh` still works and is now the same as `deploy.sh --web`; `build_mpy.sh rollback` switches the device back to plain `.py` files.
+4. Reboot the device. On first boot it starts in Wi-Fi access-point mode (`Tab5-Setup`, a random per-device password shown in the on-screen menu) so you can connect it to your Wi-Fi network from the web UI.
+5. Open the device's IP address in a browser to configure widgets, dashboards, and sensors.
 
-### Optional: precompiled boot (faster startup, less RAM)
+### Tests
 
-`tools/build_mpy.sh` precompiles the app to MicroPython bytecode (`.mpy`) using `mpy-cross`, splitting `main.py` into a thin `boot` stub plus a compiled `app.mpy`. This removes several seconds of on-device compilation at every boot. Requires `mpy-cross` matching the firmware's MicroPython version (`pip install mpy-cross==1.27.0.post2`):
-```bash
-./tools/build_mpy.sh
-```
-
-**Note:** this script only compiles and deploys the `.py`/`.mpy` application files — it deliberately does not touch `static/*` (web UI assets) or `config.json`. After a `build_mpy.sh` deploy, upload any changed `static/*` files separately (e.g. via `mpremote fs cp`), otherwise the web UI will keep serving the previous version of those files.
-
-**Upgrading from a version with the separate sensor dashboard:** delete `screens/sensor_history_screen.py` (and `.mpy`) from the device — it is no longer used.
+The PC-side tests need no device: `python3 tests/run_tests.py` (see `tests/`).
 
 ## Project structure
 
 ```
 main.py                 App entry point: boot sequence, task scheduling, sensor loops, /api/all
 config.py               Config load/save (atomic writes, defaults, migrations, read-only cache)
-web_server.py           Built-in HTTP server: web UI pages and API endpoints
+web_server.py           Built-in HTTP server: request handling, auth, API endpoints
+web_pages.py            Web UI pages, dashboard editor building blocks, widget labels
 fetch_worker.py         Background thread pool for network/blocking calls
 wifi_manager.py         Wi-Fi STA/AP connection handling, early-connect boot optimization
 net_config.py           DHCP/static IP for Wi-Fi, optional W5500 LAN module (PoE), own access point
@@ -68,7 +66,7 @@ ntp_clock.py            NTP time sync and local time zone handling
 theme.py / i18n.py      Colors and translations
 burger_menu.py          On-device menu (Wi-Fi, brightness, dashboard switch)
 
-screens/                Dashboard screen (dashboard.py) and widget catalog (widget_catalog.py)
+screens/                Dashboard screen (dashboard.py), widget catalog (widget_catalog.py), charts/gauge (chart_widgets.py)
 widgets/                Reusable UI parts (card, grid, status bar, traffic lights, clock, ...)
 sensors/                Sensor drivers and processing (BME688, IAQ, BMI270, microphone, RAM history)
 static/                 Web UI assets (CSS/JS)
@@ -76,8 +74,10 @@ tools/                  Tooling: boot stub, simulator, PNG conversion, microphon
 tools/archiv/           Old one-off hardware diagnostics (not deployed)
 pictures/               README preview images
 
-copy_to_tab5.sh         Copies the web UI assets (static/) to a connected Tab5 via mpremote
-build_mpy.sh            Precompiles all modules to .mpy and deploys them
+deploy.sh               One-step deploy: compile, upload code + web files, remove obsolete files
+build_mpy.sh            Precompile only (used by deploy.sh) / rollback to .py
+copy_to_tab5.sh         Same as deploy.sh --web (kept for old habits)
+tests/                  PC-side tests (python3 tests/run_tests.py)
 ```
 
 ## Using the device

@@ -395,6 +395,87 @@ function blockSpan(row, cls) {
   return el ? parseInt(el.value, 10) : 1;
 }
 
+// Größte erlaubte Breite/Höhe einer Kachel (Typ-Grenze aus data-type-max,
+// begrenzt durch den Platz bis zum Rand)
+function spanMax(block, groupCls, total, start) {
+  const group = block.querySelector('.layout-row .' + groupCls);
+  const typeMax = group ? parseInt(group.dataset.typeMax || '1', 10) : 1;
+  return Math.max(1, Math.min(typeMax, total - start + 1));
+}
+
+// Rasterzelle (Zeile/Spalte, 1-basiert) unter dem Zeiger
+function previewCellAt(box, x, y) {
+  const rect = box.getBoundingClientRect();
+  const cols = PAGE_DATA.cols, rows = PAGE_DATA.rows;
+  const c = Math.floor((x - rect.left) / (rect.width / cols)) + 1;
+  const r = Math.floor((y - rect.top) / (rect.height / rows)) + 1;
+  return {r: Math.max(1, Math.min(rows, r)), c: Math.max(1, Math.min(cols, c))};
+}
+
+function setBlockPosition(block, r, c) {
+  const row = block.querySelector('.layout-row');
+  const input = row.querySelector('.position-select');
+  const pos = 'r' + r + '-c' + c;
+  if (input.value === pos) return;
+  input.value = pos;
+  row.querySelectorAll('.pos-cell').forEach(cell => cell.classList.toggle('selected', cell.dataset.pos === pos));
+  input.dispatchEvent(new Event('change'));   // Breite/Höhe neu begrenzen + Vorschau
+}
+
+function setBlockSpan(block, cls, value) {
+  const radio = block.querySelector('.layout-row .' + cls + '[value="' + value + '"]');
+  if (radio && !radio.checked) { radio.checked = true; return true; }
+  return false;
+}
+
+function startPreviewDrag(e, el, tile, mode, onClick) {
+  if (e.button !== undefined && e.button !== 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const box = document.getElementById('layout-preview');
+  const sx = e.clientX, sy = e.clientY;
+  let moved = false;
+  let cell = null;
+  el.setPointerCapture && el.setPointerCapture(e.pointerId);
+  el.classList.add('dragging');
+  const onMove = ev => {
+    if (!moved && Math.abs(ev.clientX - sx) + Math.abs(ev.clientY - sy) < 6) return;
+    moved = true;
+    const at = previewCellAt(box, ev.clientX, ev.clientY);
+    if (mode === 'move') {
+      // Kachel bleibt ganz im Raster
+      const c = Math.min(at.c, PAGE_DATA.cols - tile.cs + 1);
+      const r = Math.min(at.r, PAGE_DATA.rows - tile.rs + 1);
+      cell = {r, c};
+      el.style.gridArea = r + ' / ' + c + ' / span ' + tile.rs + ' / span ' + tile.cs;
+    } else {
+      const cs = Math.max(1, Math.min(at.c - tile.c + 1, spanMax(tile.block, 'span-radio-group', PAGE_DATA.cols, tile.c)));
+      const rs = Math.max(1, Math.min(at.r - tile.r + 1, spanMax(tile.block, 'row-span-radio-group', PAGE_DATA.rows, tile.r)));
+      cell = {cs, rs};
+      el.style.gridArea = tile.r + ' / ' + tile.c + ' / span ' + rs + ' / span ' + cs;
+    }
+  };
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    el.classList.remove('dragging');
+    if (!moved) { if (onClick) onClick(); return; }
+    if (cell && mode === 'move') {
+      setBlockPosition(tile.block, cell.r, cell.c);
+    } else if (cell) {
+      setBlockSpan(tile.block, 'span-radio', cell.cs);
+      setBlockSpan(tile.block, 'row-span-radio', cell.rs);
+    }
+    renderPreview();
+    const status = document.getElementById('layout-status');
+    if (status) status.textContent = 'Geändert - zum Übernehmen "Alles speichern".';
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+}
+
 function renderPreview() {
   const box = document.getElementById('layout-preview');
   if (!box) return;
@@ -440,19 +521,38 @@ function renderPreview() {
     const t0 = group[0];
     const area = t0.r + ' / ' + t0.c + ' / span ' + Math.max(...group.map(t => t.rs)) +
       ' / span ' + Math.max(...group.map(t => t.cs));
-    const el = document.createElement('button');
-    el.type = 'button';
+    const el = document.createElement('div');
     el.className = 'preview-tile' + (group.some(t => t.conflict) ? ' conflict' : '');
     el.style.gridArea = area;
-    el.textContent = group.map(t => blockTitle(t.block)).join(' / ');
-    el.title = el.textContent;
+    el.setAttribute('role', 'button');
+    el.tabIndex = 0;
+    const label = document.createElement('span');
+    label.textContent = group.map(t => blockTitle(t.block)).join(' / ');
+    el.appendChild(label);
+    el.title = label.textContent + ' - ziehen zum Verschieben';
     let next = 0;
-    el.addEventListener('click', () => {
+    const jump = () => {
       // mehrfach antippen springt reihum zu allen Kacheln dieses Feldes
       const t = group[next++ % group.length];
       t.block.scrollIntoView({behavior: 'smooth', block: 'center'});
       t.block.classList.add('flash');
       setTimeout(() => t.block.classList.remove('flash'), 1600);
+    };
+    el.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); jump(); } });
+    // Drag & Drop: ziehen verschiebt, Ecke unten rechts ändert die Größe
+    const target = group[0];
+    const maxC = spanMax(target.block, 'span-radio-group', cols, target.c);
+    const maxR = spanMax(target.block, 'row-span-radio-group', rows, target.r);
+    if (maxC > 1 || maxR > 1) {
+      const handle = document.createElement('span');
+      handle.className = 'preview-resize';
+      handle.title = 'Größe ändern';
+      el.appendChild(handle);
+      handle.addEventListener('pointerdown', e => startPreviewDrag(e, el, target, 'resize', null));
+    }
+    el.addEventListener('pointerdown', e => {
+      if (e.target.classList.contains('preview-resize')) return;
+      startPreviewDrag(e, el, target, 'move', jump);
     });
     box.appendChild(el);
   });

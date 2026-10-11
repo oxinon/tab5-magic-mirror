@@ -394,7 +394,14 @@ Warnsymbol setzt `StatusBar.set_alarm()` aus `_show_hub_alarms()`.
 
 ---
 
-## 7. Web-UI und API (`web_server.py`)
+## 7. Web-UI und API (`web_server.py`, `web_pages.py`)
+
+`web_server.py` enthält Server, Anmeldung/CSRF und die Anfrage-Behandlung,
+`web_pages.py` alles, was HTML erzeugt (Seiten, Editor, Beschriftungen).
+Werte, die main.py zur Laufzeit an `web_server` hängt, liest `web_pages`
+über `_ws()` (kein Kreis-Import). Diagramm-/Gauge-Kacheln des Geräts liegen
+in `screens/chart_widgets.py` (`ChartWidgetsMixin`, von
+`WidgetCatalogScreen` geerbt).
 
 Ein abhängigkeitsfreier HTTP-Server auf `uasyncio`, im selben Prozess wie das
 Dashboard. Seiten:

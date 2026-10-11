@@ -309,3 +309,10 @@ table.ext-table td.ext-on input { width:auto; margin:0; accent-color:var(--accen
 .mirror-alarms { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px; }
 details.display-settings { margin-top:14px; }
 details.display-settings .layout-checkbox { margin-top:4px; }
+/* Drag & Drop in der Vorschau */
+.preview-tile { position:relative; cursor:grab; touch-action:none; user-select:none; -webkit-user-select:none; }
+.preview-tile.dragging { cursor:grabbing; z-index:3; box-shadow:0 4px 14px rgba(0,0,0,.25); opacity:.92; }
+.preview-tile:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+.preview-resize { position:absolute; right:0; bottom:0; width:16px; height:16px; cursor:nwse-resize; touch-action:none;
+  background:linear-gradient(135deg, transparent 50%, var(--accent) 50%); border-bottom-right-radius:5px; opacity:.8; }
+.preview-resize:hover { opacity:1; }

@@ -134,27 +134,11 @@ i18n.set_lang(cfg.get("language", "de"))
 ntp_clock.set_general(cfg.get("general", {}))
 
 # ---------------------------------------------------------------------------
-# I2C-Bus (Grove-Port/PORT.A)
-#
-# ECHTE PINS GEFUNDEN (recherchiert, mehrfach unabhängig bestätigt - siehe
-# u.a. wiki.openelab.io/m5stack/m5stack-tab5-iot-development-kit,
-# github.com/Jasionf/M5Stack-Tab5, hackster.io "Exploring M5Stack Tab5
-# with MicroPython + LVGL"): PORT.A (Grove, HY2.0-4P) liegt auf
-# SDA=GPIO53, SCL=GPIO54 - NICHT 21/22, wie ursprünglich geraten.
-#
-# Das erklärt auch RÜCKWIRKEND, warum die geratenen Pins 21/22 das Display
-# lautlos ausgeschaltet hatten: GPIO21 ist auf der Tab5 RS485_RX und
-# GPIO22 ist LCD_BL - die Backlight-Steuerleitung des Displays selbst!
-# Ein I2C-Treiber auf GPIO22 hätte diese Funktion gekapert, was exakt zum
-# beobachteten "Display geht aus, ohne Exception" passt (Hardware-
-# Peripheriekonflikt statt sauberem Python-Fehler). Die internen Bus
-# (Touch/IMU/RTC/Power-IC) liegen übrigens auf GPIO31/32 - auch nicht 21/22.
-#
-# DEBUG_SKIP_I2C_BUS/DEBUG_DISABLE_I2C_SENSORS jetzt auf False, da die
-# Pins jetzt mit hoher Sicherheit stimmen und PORT.A für nichts anderes
-# genutzt wird (anders als die alten 21/22). Bei erneuten Problemen (z.B.
-# Display geht wieder aus) hier zuerst wieder auf True setzen, um I2C als
-# Ursache aus- oder einzugrenzen.
+# I2C-Bus (Grove-Port/PORT.A): SDA=GPIO53, SCL=GPIO54 (Tab5-Pinout).
+# NICHT 21/22: GPIO22 ist LCD_BL (Display-Hintergrundlicht) - ein I2C-Treiber
+# dort schaltet das Display ohne Fehlermeldung aus. Interner Bus (Touch/IMU/
+# RTC/Power) liegt auf GPIO31/32. Bei Display-Problemen zuerst
+# DEBUG_SKIP_I2C_BUS/DEBUG_DISABLE_I2C_SENSORS auf True setzen.
 # ---------------------------------------------------------------------------
 DEBUG_SKIP_I2C_BUS = False
 
@@ -335,7 +319,8 @@ external_histories = [TieredHistory(keys=HISTORY_KEYS[:4] + ("pressure_bar",)) f
 # den ganzen angezeigten Verlauf. Siehe _record_pressure_diff().
 diff_history = TieredHistory(keys=("raw_pa",))
 DIFF_MAX_SKEW_S = 120   # beide Messungen dürfen höchstens so weit auseinanderliegen
-widget_catalog.diff_history = diff_history
+import screens.chart_widgets as chart_widgets
+chart_widgets.diff_history = diff_history   # Differenzdruck-Verlauf für die Diagramm-Kacheln
 
 # ---------------------------------------------------------------------------
 # WLED-Lichtsteuerung (Nutzerwunsch: ein Widget, ALLE konfigurierten WLED-
@@ -732,7 +717,14 @@ async def load_monitor_task():
                 "mem_free_min": mem_min, "mem_free": gc.mem_free(),
                 "verdict": verdict, "ts": time.time(),
                 "top": top,
+                # Hintergrund-Abrufe (Diagnose: haengende Worker, Backoff je Widget)
+                "fetch_pool": fetch_worker.stats(),
             }
+            fp = _load_info["fetch_pool"]
+            if fp.get("replaced_hung") or fp.get("busy") == fp.get("workers"):
+                print("  Hintergrund-Abrufe: %d/%d belegt, %d haengende ersetzt, laufend: %s"
+                      % (fp.get("busy", 0), fp.get("workers", 0), fp.get("replaced_hung", 0),
+                         ", ".join(fp.get("in_flight", {}).keys()) or "-"))
             print("LAST 60s: %s | Verzoegerung avg %d ms, max %d ms | >100ms: %dx, >500ms: %dx | mem_free min %s"
                   % (verdict, avg, lag_max, slow, very_slow, mem_min))
             for t in top[:6]:
@@ -1229,21 +1221,8 @@ async def local_sensor_log_task():
             _push_sensor_display()
             perf.add("Sensor-Kacheln zeichnen", t0)
 
-            # AUDIT-FIX (Nutzer-Meldung: "Lokal" zeigt im Sensor-Dashboard-
-            # Chart nie Daten an, Extern 1/2 schon) - Ursache: combined wurde
-            # bisher auch dann als "nicht leer" gewertet (und in history/
-            # den Verlauf geschrieben), wenn NUR Beschleunigung und/oder
-            # Mikrofon einen Wert lieferten, der BME688 (air_reading) aber
-            # nicht "ok" war. Ein solcher Eintrag hat nie temp_c/humidity/
-            # iaq_score - genau die Messgrößen, die der Sensor-Screen-Chart
-            # zeichnet - und blieb damit für "Lokal" dauerhaft leer, egal ob
-            # der BME688 zwischenzeitlich längst gefunden wurde. Jetzt wie
-            # bei den externen Sensoren (siehe external_sensor_log_task()
-            # oben): ist der BME688 nicht ok (z.B. nicht angeschlossen), wird
-            # schlicht NICHTS geschrieben für diesen Zyklus - kein Crash,
-            # keine unvollständige Zeile. Ist er ok (beim Booten gefunden
-            # oder danach erkannt), wird ganz normal wie gewohnt bis zu 6 h
-            # im RAM gespeichert (TieredHistory, siehe sensors/history.py).
+            # Nur schreiben, wenn der BME688 gültige Werte hat - sonst entstünden
+            # Verlaufszeilen ohne Temperatur/Feuchte/IAQ (Diagramme blieben leer).
             air_ok = _latest_air_reading is not None and _latest_air_reading.ok
             if not air_ok:
                 # Diagnose (siehe _air_not_ok_logged_ms oben) - max. alle 60s,

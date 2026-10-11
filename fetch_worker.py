@@ -138,10 +138,27 @@ class _PoolWorker:
         self.wake.acquire()      # belegt: der Worker blockiert am naechsten acquire() bis submit() freigibt
         self.busy = False
         self.job = None
+        self.started_ms = None   # Beginn des laufenden Auftrags
+        self.abandoned = False   # haengt - wurde durch einen neuen Worker ersetzt
 
 
 _pool = []
 _pool_started = False
+
+# SELBSTHEILUNG (Bugfix "nach einiger Zeit laedt ein neu gewaehltes Dashboard
+# nichts mehr"): Ein Netzwerk-Aufruf kann in einem Worker dauerhaft haengen
+# (z.B. TLS/Socket ohne wirksamen Timeout nach einem WLAN-Aussetzer). Frueher
+# gab submit() dann nach STALE_IN_FLIGHT_S zwar das WIDGET frei, der WORKER
+# blieb aber fuer immer belegt - nach ein paar solchen Haengern war der ganze
+# Pool blockiert und submit() lehnte JEDEN neuen Abruf still ab. Ein schon
+# sichtbares Dashboard zeigte weiter seine alten Werte, ein frisch gewaehltes
+# blieb leer. Jetzt: ein Worker, der laenger als STALE_WORKER_S an einem
+# Auftrag haengt, wird aufgegeben und durch einen neuen Thread ersetzt
+# (hoechstens MAX_WORKER_REPLACEMENTS mal - jeder haengende Thread belegt
+# seinen Stack, bis er doch noch zurueckkehrt und sich dann selbst beendet).
+STALE_WORKER_S = 60
+MAX_WORKER_REPLACEMENTS = 12
+_replacements = [0]
 
 
 def _pool_loop(w):
@@ -156,6 +173,65 @@ def _pool_loop(w):
         with _lock:
             w.job = None
             w.busy = False
+            w.started_ms = None
+            if w.abandoned:
+                return           # wurde ersetzt - Thread beendet sich (Stack wird frei)
+
+
+def _start_worker_thread(w):
+    try:
+        _thread.stack_size(THREAD_STACK_SIZE)
+    except Exception:
+        pass
+    _thread.start_new_thread(_pool_loop, (w,))
+
+
+def _replace_hung_workers_locked():
+    """NUR mit gehaltenem _lock aufrufen. Nimmt haengende Worker aus dem Pool
+    und liefert die Ersatz-Worker, deren Threads der Aufrufer NACH dem Lock
+    startet."""
+    fresh = []
+    for w in list(_pool):
+        if not (w.busy and w.started_ms is not None and _age_s(w.started_ms) > STALE_WORKER_S):
+            continue
+        if _replacements[0] >= MAX_WORKER_REPLACEMENTS:
+            break
+        job = w.job
+        print("fetch_worker: Worker %d haengt seit %ds an %r - wird ersetzt"
+              % (w.idx, int(_age_s(w.started_ms)), job[0] if job else None))
+        w.abandoned = True
+        _pool.remove(w)
+        if job is not None and _in_flight.get(job[0]) == job[4]:
+            _in_flight.pop(job[0], None)
+        _replacements[0] += 1
+        nw = _PoolWorker(w.idx)
+        fresh.append(nw)
+    return fresh
+
+
+def _start_replacements(fresh):
+    for nw in fresh:
+        try:
+            _start_worker_thread(nw)
+        except Exception as e:
+            print("fetch_worker: Ersatz-Worker %d nicht startbar: %r" % (nw.idx, e))
+            continue
+        with _lock:
+            _pool.append(nw)
+
+
+def stats():
+    """Zustand fuer die Diagnose (/api/all, Auslastungs-Monitor)."""
+    with _lock:
+        now_s = time.time() if time is not None else 0
+        return {
+            "workers": len(_pool),
+            "busy": sum(1 for w in _pool if w.busy),
+            "replaced_hung": _replacements[0],
+            "in_flight": dict((k, round(_age_s(v), 1)) for k, v in _in_flight.items()),
+            "backoff": dict((k, int(t - now_s)) for k, t in _retry_after.items() if t > now_s),
+            "waiting_results": len(_results),
+        }
 
 
 def start_pool():
@@ -226,41 +302,47 @@ def submit(widget_id, fetcher_fn, screen, parts, backoff_base_s=None, backoff_ma
     if not _pool_started:
         start_pool()   # Notfall: falls main.py den Pool nicht schon frueh gestartet hat
     worker = None
+    fresh = []
     with _lock:
+        if _pool:
+            fresh = _replace_hung_workers_locked()
         if not _network_ready and not widget_id.startswith("bg:"):
-            return False
+            return _after_submit(fresh, False)
         if backoff_base_s is not None and backoff_max_s is not None:
             _backoff_override[widget_id] = (backoff_base_s, backoff_max_s)
         started = _in_flight.get(widget_id)
         if started is not None:
             if _age_s(started) < STALE_IN_FLIGHT_S:
-                return False
+                return _after_submit(fresh, False)
             # Hängengebliebener Abruf: Widget wieder freigeben (siehe
             # STALE_IN_FLIGHT_S). Ein evtl. später doch noch fertig werdender
             # alter Thread schreibt höchstens ein veraltetes Ergebnis.
             print("fetch_worker: Abruf %r hängt seit >%ds - gebe frei" % (widget_id, STALE_IN_FLIGHT_S))
             _in_flight.pop(widget_id, None)
         if len(_in_flight) >= MAX_CONCURRENT:
-            return False
+            return _after_submit(fresh, False)
         if not widget_id.startswith("bg:"):
             widget_jobs = 0
             for k in _in_flight:
                 if not k.startswith("bg:"):
                     widget_jobs += 1
             if widget_jobs >= MAX_WIDGET_CONCURRENT:
-                return False
+                return _after_submit(fresh, False)
         if time is not None and time.time() < _retry_after.get(widget_id, 0):
-            return False  # Backoff aktiv, siehe _update_backoff_locked()
+            return _after_submit(fresh, False)  # Backoff aktiv, siehe _update_backoff_locked()
+        token = _now_ms()
         if _pool:
             for w in _pool:
                 if not w.busy:
                     worker = w
                     break
             if worker is None:
-                return False   # alle Worker beschaeftigt - naechster Zyklus
+                return _after_submit(fresh, False)   # alle Worker beschaeftigt - naechster Zyklus
             worker.busy = True
-            worker.job = (widget_id, fetcher_fn, screen, parts)
-        _in_flight[widget_id] = _now_ms()
+            worker.started_ms = token
+            worker.job = (widget_id, fetcher_fn, screen, parts, token)
+        _in_flight[widget_id] = token
+    _start_replacements(fresh)
     if worker is not None:
         try:
             worker.wake.release()   # Worker aufwecken
@@ -282,7 +364,7 @@ def submit(widget_id, fetcher_fn, screen, parts, backoff_base_s=None, backoff_ma
     except Exception:
         pass  # falls diese Firmware stack_size() nicht unterstützt - dann eben mit Default-Größe versuchen
     try:
-        _thread.start_new_thread(_worker, (widget_id, fetcher_fn, screen, parts))
+        _thread.start_new_thread(_worker, (widget_id, fetcher_fn, screen, parts, token))
     except Exception as e:
         # Thread konnte nicht gestartet werden (z.B. zu wenig zusammenhängender
         # RAM für den 64-KB-Stack nach längerer Laufzeit). Vorher blieb die
@@ -293,6 +375,13 @@ def submit(widget_id, fetcher_fn, screen, parts, backoff_base_s=None, backoff_ma
         _log_start_failure(widget_id, e)
         return False
     return True
+
+
+def _after_submit(fresh, result):
+    """Ersatz-Worker (siehe _replace_hung_workers_locked) erst nach dem Lock starten."""
+    if fresh:
+        _start_replacements(fresh)
+    return result
 
 
 def _update_backoff_locked(widget_id, ok):
@@ -326,7 +415,7 @@ def in_backoff(widget_id):
         return time.time() < _retry_after.get(widget_id, 0)
 
 
-def _worker(widget_id, fetcher_fn, screen, parts):
+def _worker(widget_id, fetcher_fn, screen, parts, token=None):
     try:
         data = fetcher_fn(screen, parts)
     except Exception as e:
@@ -354,7 +443,11 @@ def _worker(widget_id, fetcher_fn, screen, parts):
             entry[2] += 1
         else:
             _results[widget_id] = data
-        _in_flight.pop(widget_id, None)
+        # Nur den EIGENEN Eintrag freigeben - ein inzwischen ersetzter, spaet
+        # zurueckkehrender Worker darf einen neueren Abruf desselben Widgets
+        # nicht als "fertig" markieren.
+        if token is None or _in_flight.get(widget_id) == token:
+            _in_flight.pop(widget_id, None)
         _update_backoff_locked(widget_id, bool(data) and data.get("ok"))
 
 
