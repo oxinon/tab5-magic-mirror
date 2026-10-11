@@ -3,7 +3,7 @@
 // Python-String (Optimierungs-Backlog Punkt 5/7).
 // Erwartet window.PAGE_DATA.cols/rows (siehe kleines Inline-Script direkt
 // vor dieser Datei im HTML - die einzigen pro Seitenaufruf wirklich
-// dynamischen Werte hier, für addHaRow()'s Klick-Raster).
+// dynamischen Werte hier, für das Positions-Raster und die Vorschau).
 
 function loadLogoList(block) {
   const listEl = block.querySelector('.f-logo-list');
@@ -306,230 +306,163 @@ function wirePositionGrid(row) {
   });
 }
 
-function addHaRow() {
-  const block = document.createElement('div');
-  block.className = 'widget-block';
-  block.innerHTML =
-    '<div class="layout-row" data-cols="' + PAGE_DATA.cols + '" data-rows="' + PAGE_DATA.rows + '" data-ha="true">' +
-    '<input type="text" class="title-input" placeholder="Titel">' +
-    '<input type="text" class="entity-input" placeholder="entity_id">' +
-    '<select class="type-select"><option value="ha_entity">Anzeige (Sensor)</option>' +
-    '<option value="ha_switch">Schalter (Home Assistant)</option></select>' +
-    '<div class="widget-controls-col">' +
-    '<label class="layout-checkbox"><input type="checkbox" class="enabled-cb" checked>an</label>' +
-    '<span class="span-fixed">1x</span>' +
-    '</div>' +
-    '<div class="pos-grid-wrap">' + buildPositionGridHtml(PAGE_DATA.cols, PAGE_DATA.rows, 'r1-c1') + '</div>' +
-    '<button type="button" class="remove secondary" onclick="this.closest(\'.widget-block\').remove()">&times;</button>' +
-    '</div>';
-  // In die "Home Assistant"-Kategorie einhängen, falls es schon eine
-  // gibt (an ihrem Titel erkannt) - sonst direkt in den Container
-  // (passiert nur, wenn noch gar keine HA-Kachel existiert und die
-  // Kategorie deshalb noch gar nicht gerendert wurde).
-  let targetBody = null;
-  document.querySelectorAll('.widget-category summary').forEach(summary => {
-    if (summary.textContent.indexOf('Home Assistant') !== -1) {
-      targetBody = summary.parentElement.querySelector('.category-body');
-    }
-  });
-  (targetBody || document.getElementById('dashboard-layout-rows')).appendChild(block);
-  wirePositionGrid(block.querySelector('.layout-row'));
+// ---------------------------------------------------------------------
+// Aufgeräumter Editor: aktive Kacheln oben (#active-rows), ausgeschaltete
+// in der Bibliothek (#widget-library), Raster-Vorschau, ein Menü
+// "+ Kachel hinzufügen". Neue Kacheln entstehen aus serverseitig
+// gerenderten <template id="tpl-TYP">-Vorlagen (web_server.py::
+// _add_menu_html) - dieselbe Funktion wie für gespeicherte Zeilen.
+// ---------------------------------------------------------------------
+let newTileCounter = 0;
+
+function addTile(type) {
+  const tpl = document.getElementById('tpl-' + type);
+  if (!tpl) return;
+  const newId = type + '_' + Date.now().toString(36) + (newTileCounter++);
+  const holder = document.createElement('div');
+  holder.innerHTML = tpl.innerHTML.split('__NEWID__').join(newId);
+  const block = holder.firstElementChild;
+  document.getElementById('active-rows').appendChild(block);
+  wireBlock(block);
+  updateEditorState();
+  block.classList.add('flash');
+  block.scrollIntoView({behavior: 'smooth', block: 'center'});
+  setTimeout(() => block.classList.remove('flash'), 1600);
 }
 
-// "+ Balkendiagramm/Liniendiagramm hinzufügen" (Nutzerwunsch) - dasselbe
-// Grundprinzip wie addHaRow() oben (beliebig oft instanziierbarer Typ,
-// daher kein fester Katalog-Eintrag), aber MIT einem vollen data-widget-
-// JSON von Anfang an (statt der isHa-Sonderbehandlung in
-// saveDashboardLayout()) - so läuft ein neu hinzugefügtes Diagramm beim
-// Speichern über exakt denselben Code-Pfad wie ein vom Server bereits
-// gerenderter Diagramm-Block (JSON.parse(dataset.widget) +
-// applyWidgetDetails()), keine Sonderfälle nötig.
-function addChartRow(chartType) {
-  const typeLabel = chartType === 'bar_chart' ? 'Balkendiagramm' : 'Liniendiagramm';
-  const widget = {
-    id: 'chart_' + Date.now().toString(36),
-    type: chartType, title: '', position: 'r1-c1', col_span: 1, row_span: 1,
-    enabled: true, sensor: 'internal', metric: 'temp_c', range_s: 3600,
-  };
-  const sensorOptions = Object.entries(PAGE_DATA.chartSensors)
-    .map(([k, v]) => '<option value="' + k + '"' + (k === widget.sensor ? ' selected' : '') + '>' + v + '</option>').join('');
-  const metricOptions = Object.entries(PAGE_DATA.chartMetrics)
-    .map(([k, v]) => '<option value="' + k + '"' + (k === widget.metric ? ' selected' : '') + '>' + v + '</option>').join('');
-  const rangeOptions = PAGE_DATA.chartRanges
-    .map(([seconds, label]) => '<option value="' + seconds + '"' + (seconds === widget.range_s ? ' selected' : '') + '>' + label + '</option>').join('');
-
-  const block = document.createElement('div');
-  block.className = 'widget-block';
-  block.dataset.widget = JSON.stringify(widget);
-  block.innerHTML =
-    '<div class="layout-row" data-cols="' + PAGE_DATA.cols + '" data-rows="' + PAGE_DATA.rows + '" data-ha="false">' +
-    '<input type="text" class="title-input" value="" placeholder="Titel (optional)" style="width:170px;">' +
-    '<div class="layout-row-label">' + typeLabel + '</div>' +
-    '<div class="widget-controls-col">' +
-    '<label class="layout-checkbox"><input type="checkbox" class="enabled-cb" checked>an</label>' +
-    '<div class="span-radio-group" data-type-max="2"><label class="span-option">' +
-    '<input type="radio" class="span-radio" name="span_' + widget.id + '" value="1" checked>1x</label></div>' +
-    '<div class="row-span-radio-group" data-type-max="2"><label class="span-option">' +
-    '<input type="radio" class="row-span-radio" name="rowspan_' + widget.id + '" value="1" checked>1x</label></div>' +
-    '</div>' +
-    '<div class="pos-grid-wrap">' + buildPositionGridHtml(PAGE_DATA.cols, PAGE_DATA.rows, 'r1-c1') + '</div>' +
-    '<button type="button" class="remove secondary" onclick="this.closest(\'.widget-block\').remove()">&times;</button>' +
-    '</div>' +
-    '<details class="widget-details" open>' +
-    '<summary>Sensor, Messgröße &amp; Zeitraum</summary>' +
-    '<div class="row">' +
-    '<div><label>Sensor</label><select class="f-chart-sensor">' + sensorOptions + '</select></div>' +
-    '<div><label>Messgröße</label><select class="f-chart-metric">' + metricOptions + '</select></div>' +
-    '<div><label>Zeitraum</label><select class="f-chart-range">' + rangeOptions + '</select></div>' +
-    '</div>' +
-    '</details>';
-
-  let targetBody = null;
-  document.querySelectorAll('.widget-category summary').forEach(summary => {
-    if (summary.textContent.indexOf('Diagramme') !== -1) {
-      targetBody = summary.parentElement.querySelector('.category-body');
-    }
-  });
-  (targetBody || document.getElementById('dashboard-layout-rows')).appendChild(block);
+function wireBlock(block) {
   const row = block.querySelector('.layout-row');
-  wirePositionGrid(row);
-  row.querySelector('.position-select').addEventListener('change', () => {
+  const pos = row.querySelector('.position-select');
+  pos.addEventListener('change', () => {
     recomputeSpanOptions(row);
     recomputeRowSpanOptions(row);
+    renderPreview();
   });
-  // Sofort auf 1x/2x aufklappen (statt erst beim ersten Positionswechsel) -
-  // der Radio-"name" oben ist schon eindeutig genug (enthält widget.id),
-  // recomputeSpanOptions() ersetzt ihn beim ersten Aufruf ohnehin 1:1.
+  wirePositionGrid(row);
+  wireGeoSearch(block);
+  wireAgsSearch(block);
+  const cb = row.querySelector('.enabled-cb');
+  cb.addEventListener('change', () => moveOnToggle(block, cb.checked));
   recomputeSpanOptions(row);
   recomputeRowSpanOptions(row);
 }
 
-// "+ Gauge hinzufügen" - gleiches Prinzip wie addChartRow(), dazu Skala
-// und Ampel-Bereich (siehe web_server.py::_widget_details_html()).
-function addGaugeRow() {
-  const widget = {
-    id: 'gauge_' + Date.now().toString(36),
-    type: 'gauge', title: '', position: 'r1-c1', col_span: 1, row_span: 1,
-    enabled: true, sensor: 'ext1', metric: 'pressure_bar', decimals: 1,
-    scale_min: 0, scale_max: 35, green_min: 5, green_max: 25, low_color: 'blue', high_color: 'red',
-  };
-  const opts = (map, sel) => Object.entries(map)
-    .map(([k, v]) => '<option value="' + k + '"' + (k === sel ? ' selected' : '') + '>' + v + '</option>').join('');
-  const num = (cls, v) => '<input type="number" step="any" class="' + cls + '" value="' + v + '">';
-
-  const block = document.createElement('div');
-  block.className = 'widget-block';
-  block.dataset.widget = JSON.stringify(widget);
-  block.innerHTML =
-    '<div class="layout-row" data-cols="' + PAGE_DATA.cols + '" data-rows="' + PAGE_DATA.rows + '" data-ha="false">' +
-    '<input type="text" class="title-input" value="" placeholder="Titel (optional)" style="width:170px;">' +
-    '<div class="layout-row-label">Gauge</div>' +
-    '<div class="widget-controls-col">' +
-    '<label class="layout-checkbox"><input type="checkbox" class="enabled-cb" checked>an</label>' +
-    '<div class="span-radio-group" data-type-max="2"><label class="span-option">' +
-    '<input type="radio" class="span-radio" name="span_' + widget.id + '" value="1" checked>1x</label></div>' +
-    '<div class="row-span-radio-group" data-type-max="2"><label class="span-option">' +
-    '<input type="radio" class="row-span-radio" name="rowspan_' + widget.id + '" value="1" checked>1x</label></div>' +
-    '</div>' +
-    '<div class="pos-grid-wrap">' + buildPositionGridHtml(PAGE_DATA.cols, PAGE_DATA.rows, 'r1-c1') + '</div>' +
-    '<button type="button" class="remove secondary" onclick="this.closest(\'.widget-block\').remove()">&times;</button>' +
-    '</div>' +
-    '<details class="widget-details" open>' +
-    '<summary>Sensor, Messgröße, Skala &amp; Farben</summary>' +
-    '<div class="row">' +
-    '<div><label>Sensor</label><select class="f-chart-sensor">' + opts(PAGE_DATA.chartSensors, widget.sensor) + '</select></div>' +
-    '<div><label>Messgröße</label><select class="f-chart-metric">' + opts(PAGE_DATA.gaugeMetrics, widget.metric) + '</select></div>' +
-    '<div><label>Nachkommastellen</label><input type="number" class="f-gauge-decimals" min="0" max="3" step="1" value="1"></div>' +
-    '</div>' +
-    '<div class="row">' +
-    '<div><label>Skala von</label>' + num('f-gauge-scale-min', widget.scale_min) + '</div>' +
-    '<div><label>Skala bis</label>' + num('f-gauge-scale-max', widget.scale_max) + '</div>' +
-    '</div>' +
-    '<div class="row">' +
-    '<div><label>Amber ab (leer = kein Amber)</label>' + num('f-gauge-yellow-min', '') + '</div>' +
-    '<div><label>Grün ab (Min)</label>' + num('f-gauge-green-min', widget.green_min) + '</div>' +
-    '<div><label>Grün bis (Max)</label>' + num('f-gauge-green-max', widget.green_max) + '</div>' +
-    '<div><label>Amber bis (leer = kein Amber)</label>' + num('f-gauge-yellow-max', '') + '</div>' +
-    '</div>' +
-    '<div class="row">' +
-    '<div><label>Farbe ganz unten</label><select class="f-gauge-low-color">' + opts(PAGE_DATA.gaugeColors, widget.low_color) + '</select></div>' +
-    '<div><label>Farbe ganz oben</label><select class="f-gauge-high-color">' + opts(PAGE_DATA.gaugeColors, widget.high_color) + '</select></div>' +
-    '</div>' +
-    '<div class="hint">Beispiel: Skala 0 bis 35 bar, grün von 5 bis 25, amber bis 30 - darüber rot, unter 5 blau. ' +
-    'Den Namen (z.B. "Hochdruck") oben im Feld "Titel" eintragen.</div>' +
-    '</details>';
-
-  let targetBody = null;
-  document.querySelectorAll('.widget-category summary').forEach(summary => {
-    if (summary.textContent.indexOf('Diagramme') !== -1) {
-      targetBody = summary.parentElement.querySelector('.category-body');
-    }
-  });
-  (targetBody || document.getElementById('dashboard-layout-rows')).appendChild(block);
-  const row = block.querySelector('.layout-row');
-  wirePositionGrid(row);
-  row.querySelector('.position-select').addEventListener('change', () => {
-    recomputeSpanOptions(row);
-    recomputeRowSpanOptions(row);
-  });
-  recomputeSpanOptions(row);
-  recomputeRowSpanOptions(row);
+// An/Aus verschiebt die Zeile zwischen "Auf diesem Dashboard" und der Bibliothek
+function moveOnToggle(block, enabled) {
+  if (enabled) {
+    document.getElementById('active-rows').appendChild(block);
+  } else {
+    document.getElementById('library-recent').prepend(block);
+  }
+  updateEditorState();
 }
 
-// "+ Differenzdruck hinzufügen" (Nutzerwunsch: Luftdruck Extern 1 vs.
-// Extern 2 gegenüberstellen) - gleiches Grundprinzip wie addChartRow()
-// oben, aber ohne Sensor/Messgröße-Auswahl (fester Aufbau, siehe
-// web_server.py::_widget_details_html()).
-function addPressureDiffRow() {
-  const widget = {
-    id: 'pdiff_' + Date.now().toString(36),
-    type: 'pressure_diff', title: '', position: 'r1-c1', col_span: 1, row_span: 1,
-    enabled: true, range_s: 3600,
-  };
-  const rangeOptions = PAGE_DATA.chartRanges
-    .map(([seconds, label]) => '<option value="' + seconds + '"' + (seconds === widget.range_s ? ' selected' : '') + '>' + label + '</option>').join('');
+function updateEditorState() {
+  const active = document.querySelectorAll('#active-rows .widget-block').length;
+  const lib = document.querySelectorAll('#widget-library .widget-block').length;
+  const set = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+  set('active-count', '(' + active + ')');
+  set('library-count', '(' + lib + ')');
+  const empty = document.getElementById('active-empty');
+  if (empty) empty.style.display = active ? 'none' : '';
+  document.querySelectorAll('#widget-library details.widget-category').forEach(cat => {
+    const n = cat.querySelectorAll('.widget-block').length;
+    const cnt = cat.querySelector('.category-count');
+    if (cnt) cnt.textContent = '(' + n + ')';
+    cat.style.display = n ? '' : 'none';
+  });
+  renderPreview();
+}
 
-  const block = document.createElement('div');
-  block.className = 'widget-block';
-  block.dataset.widget = JSON.stringify(widget);
-  block.innerHTML =
-    '<div class="layout-row" data-cols="' + PAGE_DATA.cols + '" data-rows="' + PAGE_DATA.rows + '" data-ha="false">' +
-    '<input type="text" class="title-input" value="" placeholder="Titel (optional)" style="width:170px;">' +
-    '<div class="layout-row-label">Differenzdruck</div>' +
-    '<div class="widget-controls-col">' +
-    '<label class="layout-checkbox"><input type="checkbox" class="enabled-cb" checked>an</label>' +
-    '<div class="span-radio-group" data-type-max="2"><label class="span-option">' +
-    '<input type="radio" class="span-radio" name="span_' + widget.id + '" value="1" checked>1x</label></div>' +
-    '<div class="row-span-radio-group" data-type-max="2"><label class="span-option">' +
-    '<input type="radio" class="row-span-radio" name="rowspan_' + widget.id + '" value="1" checked>1x</label></div>' +
-    '</div>' +
-    '<div class="pos-grid-wrap">' + buildPositionGridHtml(PAGE_DATA.cols, PAGE_DATA.rows, 'r1-c1') + '</div>' +
-    '<button type="button" class="remove secondary" onclick="this.closest(\'.widget-block\').remove()">&times;</button>' +
-    '</div>' +
-    '<details class="widget-details" open>' +
-    '<summary>Zeitraum</summary>' +
-    '<div class="row">' +
-    '<div><label>Zeitraum</label><select class="f-chart-range">' + rangeOptions + '</select></div>' +
-    '</div>' +
-    '<div class="hint">Zeigt immer die Luftdruck-Differenz zwischen "Extern 1" und "Extern 2" ' +
-    '(siehe <a href="/sensors">/sensors</a>) - kein Sensor/Messgröße-Feld nötig.</div>' +
-    '</details>';
+function blockTitle(block) {
+  const titleEl = block.querySelector('.layout-row .title-input');
+  const labelEl = block.querySelector('.layout-row .layout-row-label');
+  const typeSel = block.querySelector('.layout-row .type-select');
+  const own = titleEl && titleEl.value.trim();
+  if (own) return own;
+  // Kurzform für die Vorschau: Klammerzusatz weg, bei Klima/Luftqualität die Quelle dazu
+  let text = labelEl ? labelEl.textContent.trim().replace(/\s*\(.*\)\s*$/, '') :
+    (typeSel ? typeSel.options[typeSel.selectedIndex].text : 'Kachel');
+  const src = block.querySelector('.f-tile-sensor');
+  if (src) text += ' - ' + src.options[src.selectedIndex].text.replace(/^Extern \d: /, '').replace(/^SensorHub: /, 'Hub ').replace(/ \(.*\)$/, '');
+  return text;
+}
 
-  let targetBody = null;
-  document.querySelectorAll('.widget-category summary').forEach(summary => {
-    if (summary.textContent.indexOf('Diagramme') !== -1) {
-      targetBody = summary.parentElement.querySelector('.category-body');
+function blockSpan(row, cls) {
+  const el = row.querySelector('.' + cls + ':checked');
+  return el ? parseInt(el.value, 10) : 1;
+}
+
+function renderPreview() {
+  const box = document.getElementById('layout-preview');
+  if (!box) return;
+  const cols = PAGE_DATA.cols, rows = PAGE_DATA.rows;
+  const occupied = {};
+  const tiles = [];
+  document.querySelectorAll('#active-rows .widget-block').forEach(block => {
+    const row = block.querySelector('.layout-row');
+    const m = /r(\d+)-c(\d+)/.exec(row.querySelector('.position-select').value) || [0, 1, 1];
+    const r = parseInt(m[1], 10), c = parseInt(m[2], 10);
+    const cs = Math.max(1, Math.min(blockSpan(row, 'span-radio'), cols - c + 1));
+    const rs = Math.max(1, Math.min(blockSpan(row, 'row-span-radio'), rows - r + 1));
+    const t = {block, r, c, cs, rs, conflict: false};
+    for (let rr = r; rr < r + rs; rr++) {
+      for (let cc = c; cc < c + cs; cc++) {
+        const key = rr + '-' + cc;
+        if (occupied[key]) { occupied[key].conflict = true; t.conflict = true; } else { occupied[key] = t; }
+      }
     }
+    tiles.push(t);
   });
-  (targetBody || document.getElementById('dashboard-layout-rows')).appendChild(block);
-  const row = block.querySelector('.layout-row');
-  wirePositionGrid(row);
-  row.querySelector('.position-select').addEventListener('change', () => {
-    recomputeSpanOptions(row);
-    recomputeRowSpanOptions(row);
+  box.innerHTML = '';
+  for (let rr = 1; rr <= rows; rr++) {
+    for (let cc = 1; cc <= cols; cc++) {
+      if (occupied[rr + '-' + cc]) continue;
+      const cell = document.createElement('div');
+      cell.className = 'preview-empty';
+      cell.style.gridArea = rr + ' / ' + cc;
+      cell.title = 'frei (r' + rr + '-c' + cc + ')';
+      box.appendChild(cell);
+    }
+  }
+  // Kacheln mit identischer Fläche zu EINEM Feld zusammenfassen ("A / B"),
+  // sonst würden sich die Beschriftungen überdecken
+  // (gleiche linke obere Ecke -> ein Feld in der Größe der größten Kachel)
+  const byArea = {};
+  tiles.forEach(t => {
+    const key = t.r + '-' + t.c;
+    (byArea[key] = byArea[key] || []).push(t);
   });
-  recomputeSpanOptions(row);
-  recomputeRowSpanOptions(row);
+  Object.keys(byArea).forEach(key => {
+    const group = byArea[key];
+    const t0 = group[0];
+    const area = t0.r + ' / ' + t0.c + ' / span ' + Math.max(...group.map(t => t.rs)) +
+      ' / span ' + Math.max(...group.map(t => t.cs));
+    const el = document.createElement('button');
+    el.type = 'button';
+    el.className = 'preview-tile' + (group.some(t => t.conflict) ? ' conflict' : '');
+    el.style.gridArea = area;
+    el.textContent = group.map(t => blockTitle(t.block)).join(' / ');
+    el.title = el.textContent;
+    let next = 0;
+    el.addEventListener('click', () => {
+      // mehrfach antippen springt reihum zu allen Kacheln dieses Feldes
+      const t = group[next++ % group.length];
+      t.block.scrollIntoView({behavior: 'smooth', block: 'center'});
+      t.block.classList.add('flash');
+      setTimeout(() => t.block.classList.remove('flash'), 1600);
+    });
+    box.appendChild(el);
+  });
+  const warn = document.getElementById('preview-warning');
+  const n = tiles.filter(t => t.conflict).length;
+  if (warn) warn.textContent = n ? '- ' + n + ' Kacheln liegen übereinander - bitte eine verschieben oder ausschalten' : '';
+}
+
+// Klima: Adressfeld nur bei Quelle "Anderes Gerät"
+function tileSensorChanged(sel) {
+  const wrap = sel.closest('.widget-details').querySelector('.f-url-wrap');
+  if (wrap) wrap.style.display = sel.value === 'url' ? '' : 'none';
 }
 
 function debounce(fn, ms) {  let t;
@@ -684,7 +617,22 @@ function applyWidgetDetails(widget, block) {
     widget.high_color = block.querySelector('.f-gauge-high-color').value;
     const titleEl = block.querySelector('.title-input');
     if (titleEl) widget.title = titleEl.value.trim();
+  } else if (type === 'climate' || type === 'air_quality') {
+    const sensorEl = block.querySelector('.f-tile-sensor');
+    if (sensorEl) widget.sensor = sensorEl.value;
+    const urlEl = block.querySelector('.f-base-url');
+    if (urlEl && widget.sensor === 'url') widget.base_url = urlEl.value.trim();
+    const titleEl = block.querySelector('.title-input');
+    if (titleEl) widget.title = titleEl.value.trim();
+  } else if (type.indexOf('hub_') === 0) {
+    // Alle CM4-SensorHub-Kacheln: Titel, bei Klima/Luftqualität zusätzlich der Sensor-Slot
+    const sensorEl = block.querySelector('.f-hub-sensor');
+    if (sensorEl) widget.sensor = sensorEl.value;
+    const titleEl = block.querySelector('.title-input');
+    if (titleEl) widget.title = titleEl.value.trim();
   } else if (type === 'pressure_diff') {
+    const srcEl = block.querySelector('.f-diff-source');
+    if (srcEl) widget.source = srcEl.value;
     // Fester Aufbau (immer Extern 1 vs. Extern 2, siehe
     // web_server.py::_widget_details_html()) - nur Zeitraum + optionaler
     // Titel sind hier wählbar, kein Sensor/Messgröße-Feld wie bei
@@ -791,13 +739,14 @@ function rebootDevice() {
   setTimeout(() => location.reload(), 15000);
 }
 
-document.querySelectorAll('.widget-block').forEach(block => {
-  const row = block.querySelector('.layout-row');
-  row.querySelector('.position-select').addEventListener('change', () => {
-    recomputeSpanOptions(row);
-    recomputeRowSpanOptions(row);
+document.querySelectorAll('#dashboard-layout-rows .widget-block').forEach(wireBlock);
+// Titel/Breite/Höhe ändern -> Vorschau nachziehen
+const layoutRoot = document.getElementById('dashboard-layout-rows');
+if (layoutRoot) {
+  layoutRoot.addEventListener('input', e => { if (e.target.classList.contains('title-input')) renderPreview(); });
+  layoutRoot.addEventListener('change', e => {
+    if (e.target.classList.contains('span-radio') || e.target.classList.contains('row-span-radio') ||
+        e.target.classList.contains('type-select')) renderPreview();
   });
-  wirePositionGrid(row);
-  wireGeoSearch(block);
-  wireAgsSearch(block);
-});
+}
+updateEditorState();

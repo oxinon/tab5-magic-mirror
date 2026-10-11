@@ -315,9 +315,30 @@ automatisch die Betriebsart. Der Gesamtpegel ist ein Schätzwert
 
 `external_sensor_log_task()` stößt alle 20 s pro Quelle einen Abruf an
 (`widget_sources.fetch_climate_ext`) und holt die Ergebnisse jede Sekunde ab.
-Werte landen in `external_histories`; die Kacheln Luftqualität Extern 1/2, die
-Diagramme und `/api/external-sensors-status` lesen von dort. Das Widget
-"Externes Raumklima" (`climate_ext`) fragt sein Gerät dagegen noch selbst ab.
+Werte landen in `external_histories`; Klima-/Luftqualitäts-Kacheln mit Quelle
+"Extern n", die Diagramme und `/api/external-sensors-status` lesen von dort.
+Eine Klima-Kachel mit Quelle "Anderes Gerät" (`sensor: "url"`, intern Kind
+`climate_ext`) fragt ihr Gerät dagegen selbst ab.
+
+### Zusammengefasste Sensor-Kacheln
+
+`climate` und `air_quality` gibt es nur einmal als Typ; die Quelle steht im
+Feld `sensor` - dieselben Werte wie bei den Diagrammen: `internal` (Tab5),
+`ext1`..`ext5`, `hub1`..`hub9` (CM4 SensorHub), bei Klima zusätzlich `url`.
+`DashboardScreen._build_climate()/_build_air_quality()` verzweigen danach.
+Die früheren Einzeltypen (`climate_ext`, `air_quality_ext1-5`, `hub_climate`,
+`hub_air_quality`) stellt `config._migrate_sensor_tiles()` beim Laden um;
+unbenutzte, ausgeschaltete Platzhalter fallen dabei weg.
+
+### CM4 SensorHub (`cm4_hub.py`)
+
+Eigener asyncio-Task, fragt `<adresse>/api/data` (Schema
+`core2-sensorhub.data/1`) über `sensor_hub.http_get` ab. Je benutztem Slot ein
+RAM-Verlauf (`TieredHistory`), dazu der Hub-Differenzdruck
+(`diff_history`). Lärm, Erschütterung, Kälteanlage, Energie und System
+stehen als `cm4_hub.section(...)` für die SensorHub-Kacheln bereit
+(`screens/dashboard.py::_hub_tile_lines()`); nach jeder Runde ruft der Task
+`DashboardScreen.refresh_hub_widgets()` auf.
 
 ---
 
@@ -345,8 +366,8 @@ Diagramme und `/api/external-sensors-status` lesen von dort. Das Widget
 - **Direktabruf im Access-Point-Modus**: ohne Heimnetz ist der Thread-Pool
   gesperrt; die KI-Widgets (dc_monitor/dc_monitor_light) werden dann über
   `sensor_hub.http_get` (asyncio, nicht blockierend) direkt abgefragt
-  (`widget_catalog.local_only_mode`). Der NanoC6-Sensor-Hub selbst ist
-  vorhanden, aber ausgeschaltet und ohne Web-UI.
+  (`widget_catalog.local_only_mode`). Der frühere NanoC6-Hub-Betrieb ist
+  entfernt; `sensor_hub.py` liefert nur noch HTTP-Client und /api/data-Zustand.
 - **NTP-Resync einmal täglich**.
 - **`config_save_debounce_task`**: sammelt schnelle Folge-Änderungen (z.B.
   Helligkeits-Slider) und schreibt `config.json` erst nach einer Ruhephase.
@@ -389,9 +410,18 @@ Der Editor rendert jede Kachel serverseitig und liefert das komplette
 Widget-JSON im `data-widget`-Attribut mit. Beim Speichern
 (`static/dashboard.js::saveDashboardLayout()`) schreibt `applyWidgetDetails()`
 die Formularfelder zurück ins JSON - unbekannte Felder bleiben erhalten.
-`POST /layout/dashboard/save` persistiert generisch, was der Client schickt;
-beliebig oft instanziierbare Typen (Diagramme, HA-Kacheln) werden über
-"+"-Buttons im JS angelegt.
+`POST /layout/dashboard/save` persistiert generisch, was der Client schickt.
+
+Aufbau der Seite: oben eine Raster-Vorschau (JS, aus den Zeilen berechnet,
+markiert Überlappungen), darunter alle eingeschalteten Kacheln nach Position
+sortiert, ganz unten die zugeklappte Bibliothek der ausgeschalteten Kacheln
+nach Kategorie (`DASHBOARD_CATEGORIES`). An/Aus verschiebt eine Zeile live
+zwischen beiden Bereichen. Beliebig oft instanziierbare Typen
+(`MULTI_WIDGET_TYPES`: Klima/Luftqualität, Diagramme, SensorHub-Kacheln, HA)
+kommen über das eine Menü "+ Kachel hinzufügen": `_add_menu_html()` rendert
+für jeden Typ eine `<template>`-Vorlage mit derselben Funktion
+(`_widget_block_html()`) wie die gespeicherten Zeilen; `addTile()` klont sie
+nur noch und vergibt eine neue id.
 
 ### Sicherheit
 

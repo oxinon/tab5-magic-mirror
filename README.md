@@ -56,7 +56,8 @@ web_server.py           Built-in HTTP server: web UI pages and API endpoints
 fetch_worker.py         Background thread pool for network/blocking calls
 wifi_manager.py         Wi-Fi STA/AP connection handling, early-connect boot optimization
 net_config.py           DHCP/static IP for Wi-Fi, optional W5500 LAN module (PoE), own access point
-sensor_hub.py           Non-blocking HTTP client (direct widget fetches in access-point mode); NanoC6 hub code, disabled
+sensor_hub.py           Non-blocking HTTP client and /api/data state (the old NanoC6 hub mode is removed)
+cm4_hub.py              CM4Stack SensorHub as data source (sensors, diff pressure, noise, motion, cooling, energy)
 perf.py                 Per-task timing for the load monitor
 live_stats.py           Rolling 30 s window statistics (min/max/avg/Leq)
 widget_sources.py       Data fetching for weather/news/warnings/iCal/external sensors/etc.
@@ -71,12 +72,12 @@ screens/                Dashboard screen (dashboard.py) and widget catalog (widg
 widgets/                Reusable UI parts (card, grid, status bar, traffic lights, clock, ...)
 sensors/                Sensor drivers and processing (BME688, IAQ, BMI270, microphone, RAM history)
 static/                 Web UI assets (CSS/JS)
-tools/                  Build and diagnostic tooling (mpy-cross build, simulator, PNG conversion, boot stub)
+tools/                  Tooling: boot stub, simulator, PNG conversion, microphone test
+tools/archiv/           Old one-off hardware diagnostics (not deployed)
 pictures/               README preview images
 
-mic_test_tab5.py        Standalone microphone diagnostic (see below)
-aida_sse_server.py      Companion PC-side status server (see below)
-copy_to_tab5.sh         Deploys the project to a connected Tab5 via mpremote
+copy_to_tab5.sh         Copies the web UI assets (static/) to a connected Tab5 via mpremote
+build_mpy.sh            Precompiles all modules to .mpy and deploys them
 ```
 
 ## Using the device
@@ -152,6 +153,16 @@ The web UI's Sensors page lets you configure up to two additional network sensor
 
 Changes to external source settings require a device reboot to take effect.
 
+## CM4Stack SensorHub as data source
+
+A CM4Stack SensorHub (JSON schema `core2-sensorhub.data/1` at `/api/data`, up to 9 BME688 slots plus differential pressure) can be added on the Sensors page ("CM4 SensorHub": enable, address, poll interval). It is handled by `cm4_hub.py`, polled with the non-blocking HTTP client, and takes effect without a reboot.
+
+- Every used hub slot gets its own 6 h RAM history and appears as source "SensorHub: <name> (Slot n)" in bar/line charts and gauges.
+- New dashboard tiles (any number, slot selectable): "SensorHub-Klima" (temperature, humidity, pressure, IAQ) and "SensorHub-Luftqualität" (IAQ traffic light).
+- The differential pressure widget can use the hub's own `diff.dp_pa` (source "SensorHub").
+- Further hub tiles (any number, added via "+ SensorHub-Kachel hinzufügen" in the editor): noise level (`noise`), vibration/quake (`motion`), refrigeration plant (`cooling`: HP/LP, T0/Tc, superheat/subcooling, chilled water; up to 2x2), energy meters (`energy`), hub system status (`system`) and the current differential pressure value (`diff`). Tiles show "--" plus the hub's message while a section has no sensor attached.
+- `/api/cm4-hub-status` returns the last state the Tab5 received.
+
 ## Performance and load monitoring
 
 The display, touch, sensors and web server share one main loop. The System page shows a **load** card (also `/api/load` and a log line every minute) that measures how late the main loop runs:
@@ -189,9 +200,9 @@ The System page in the web UI has a button to boot into the stock UIFlow2 startu
 
 ## Microphone test
 
-`mic_test_tab5.py` checks the built-in microphone (ES7210 dual-mic front end) with different settings and prints min/max, share of zero samples, RMS and dBFS per measurement:
+`tools/mic_test_tab5.py` checks the built-in microphone (ES7210 dual-mic front end) with different settings and prints min/max, share of zero samples, RMS and dBFS per measurement:
 ```bash
-mpremote connect /dev/ttyACM0 run mic_test_tab5.py
+mpremote connect /dev/ttyACM0 run tools/mic_test_tab5.py
 ```
 Stop the dashboard app first (Ctrl+C), otherwise two programs access the microphone at the same time. Findings on the reference device: mono at 16 kHz with the microphone kept running and the default magnification (2) works best; restarting the microphone for every measurement returns zeros/artifacts, magnification 16+ clips.
 

@@ -96,7 +96,8 @@ class DashboardScreen(WidgetCatalogScreen):
                  mic_source, history, ha_client, atom_clients=None, sd_logger=None,
                  parent=None, on_menu_pressed=None, history_long=None,
                  external_histories=None, external_sources_cfg=None,
-                 wled_devices=None):
+                 wled_devices=None, dashboard_tabs=None, active_tab_id=None,
+                 on_tab_selected=None):
         self.mic = mic_source
         self.history = history
         # Für die neuen Diagramm-Widgets (Balken-/Liniendiagramm, siehe
@@ -130,10 +131,59 @@ class DashboardScreen(WidgetCatalogScreen):
         # da _build_widget() generisch per getattr() dispatcht.
         super().__init__(screen_config, api_client, air_sensor_manager,
                           accel_source, parent, on_menu_pressed,
-                          wled_devices=wled_devices)
+                          wled_devices=wled_devices,
+                          dashboard_tabs=dashboard_tabs,
+                          active_tab_id=active_tab_id,
+                          on_tab_selected=on_tab_selected)
+
+    # ---- Zusammengefasste Sensor-Kacheln (Aufräumen) ----
+    # "climate" und "air_quality" gibt es nur noch EINMAL als Typ, die
+    # Quelle steht im Feld "sensor" (dieselben Werte wie bei den Diagrammen):
+    #   "internal"     - eigener BME688 des Tab5 (Standard)
+    #   "ext1".."ext5" - externe Quellen von /sensors (RAM-Verlauf)
+    #   "hub1".."hub9" - Sensor-Slot des CM4-SensorHubs (cm4_hub.py)
+    #   "url"          - nur Klima: anderes Gerät mit eigener Adresse
+    #                    (früher Typ "climate_ext", Feld "base_url")
+    # Alte Typen (climate_ext, air_quality_ext1-5, hub_climate,
+    # hub_air_quality) stellt config.py::_migrate_sensor_tiles() beim Laden um.
+    def _build_climate(self, card, cfg):
+        sensor = cfg.get("sensor") or "internal"
+        if sensor.startswith("hub"):
+            return self._build_hub_climate(card, cfg)
+        if sensor == "url":
+            return self._build_climate_ext(card, cfg)
+        if sensor.startswith("ext"):
+            return self._build_climate_ext_hist(card, cfg, _ext_index(sensor))
+        return self._build_climate_local(card, cfg)
+
+    def _build_air_quality(self, card, cfg):
+        sensor = cfg.get("sensor") or "internal"
+        if sensor.startswith("hub"):
+            return self._build_hub_air_quality(card, cfg)
+        if sensor.startswith("ext"):
+            return self._build_air_quality_ext(card, cfg, _ext_index(sensor))
+        return self._build_air_quality_local(card, cfg)
+
+    def _ext_source_name(self, idx):
+        src = self.external_sources_cfg[idx] if idx < len(self.external_sources_cfg) else {}
+        return src.get("name") or ("Extern %d" % (idx + 1))
+
+    # Klima aus einer externen Quelle (Extern 1-5) - liest nur den jüngsten
+    # Eintrag aus external_histories (wie die Luftqualitäts-Ampel Extern),
+    # kein eigener Abruf; aktualisiert in _refresh_local_sensors().
+    def _build_climate_ext_hist(self, card, cfg, idx):
+        card.add_title(cfg.get("title") or self._ext_source_name(idx),
+                        font=lv.font_montserrat_24, color=COLORS["accent"])
+        self._parts[cfg["id"]] = {
+            "kind": "climate_ext_hist", "ext_idx": idx,
+            "temp": card.add_label("--", font=lv.font_montserrat_48, color=COLORS["fg"]),
+            "humidity": card.add_label("--", font=lv.font_montserrat_24, color=COLORS["fg_dim"]),
+            "pressure": card.add_label("--", font=lv.font_montserrat_24, color=COLORS["fg_dim"]),
+            "iaq": card.add_label("--", font=lv.font_montserrat_24, color=COLORS["fg_faint"]),
+        }
 
     # ---- Klima (BME688 Temperatur/Feuchte/Druck) ----
-    def _build_climate(self, card, cfg):
+    def _build_climate_local(self, card, cfg):
         card.add_title(cfg.get("title") or STRINGS[CARD_TITLE_KEYS["climate"]],
                         font=lv.font_montserrat_24, color=COLORS["accent"])
         self._parts[cfg["id"]] = {
@@ -152,7 +202,7 @@ class DashboardScreen(WidgetCatalogScreen):
         }
 
     # ---- Luftqualität (lokaler BME688-Sensor, unabhängig vom air_quality_mirror-Widget) ----
-    def _build_air_quality(self, card, cfg):
+    def _build_air_quality_local(self, card, cfg):
         card.add_title(cfg.get("title") or STRINGS[CARD_TITLE_KEYS["air_quality"]],
                         font=lv.font_montserrat_24, color=COLORS["accent"])
         light = AirQualityLight(card.content_parent(), diameter=58)
@@ -177,8 +227,8 @@ class DashboardScreen(WidgetCatalogScreen):
     # _chart_history_rows()); diese Kachel liest nur den jüngsten Eintrag
     # daraus (siehe _refresh_local_sensors() unten).
     def _build_air_quality_ext(self, card, cfg, idx):
-        title_key = "air_quality_ext%d" % (idx + 1)
-        card.add_title(cfg.get("title") or STRINGS[CARD_TITLE_KEYS[title_key]],
+        card.add_title(cfg.get("title") or ("%s %s" % (STRINGS[CARD_TITLE_KEYS["air_quality"]],
+                                                        self._ext_source_name(idx))),
                         font=lv.font_montserrat_24, color=COLORS["accent"])
         light = AirQualityLight(card.content_parent(), diameter=58)
         card.place(light)
@@ -188,20 +238,160 @@ class DashboardScreen(WidgetCatalogScreen):
             "value": card.add_label("--", font=lv.font_montserrat_48, color=COLORS["fg"]),
         }
 
-    def _build_air_quality_ext1(self, card, cfg):
-        self._build_air_quality_ext(card, cfg, 0)
+    # ---- CM4-SensorHub (siehe cm4_hub.py) - Nutzerwunsch: dieselben BME-
+    # Kacheln wie für den lokalen Sensor/Extern 1-5, aber für einen frei
+    # wählbaren Sensor-Slot des externen SensorHubs ("sensor": "hub1".."hub9").
+    # Beliebig oft pro Dashboard. Kein eigener Abruf: der Hub-Task in
+    # main.py ruft nach jeder Runde refresh_hub_widgets() auf.
+    def _hub_slot(self, cfg):
+        import cm4_hub
+        slot = cm4_hub.parse_source(cfg.get("sensor"))
+        return slot if slot is not None else 1
 
-    def _build_air_quality_ext2(self, card, cfg):
-        self._build_air_quality_ext(card, cfg, 1)
+    def _hub_title(self, cfg):
+        import cm4_hub
+        return cfg.get("title") or cm4_hub.slot_label(self._hub_slot(cfg))
 
-    def _build_air_quality_ext3(self, card, cfg):
-        self._build_air_quality_ext(card, cfg, 2)
+    def _build_hub_climate(self, card, cfg):
+        title = card.add_title(self._hub_title(cfg), font=lv.font_montserrat_24, color=COLORS["accent"])
+        parts = {
+            "kind": "hub_climate", "cfg": cfg, "slot": self._hub_slot(cfg),
+            "title": title, "title_text": None, "last": None,
+            "temp": card.add_label("--", font=lv.font_montserrat_48, color=COLORS["fg"]),
+            "humidity": card.add_label("--", font=lv.font_montserrat_24, color=COLORS["fg_dim"]),
+            "pressure": card.add_label("--", font=lv.font_montserrat_24, color=COLORS["fg_dim"]),
+            "iaq": card.add_label("--", font=lv.font_montserrat_24, color=COLORS["fg_faint"]),
+        }
+        self._parts[cfg["id"]] = parts
+        self._paint_hub_widget(parts)
 
-    def _build_air_quality_ext4(self, card, cfg):
-        self._build_air_quality_ext(card, cfg, 3)
+    def _build_hub_air_quality(self, card, cfg):
+        title = card.add_title(self._hub_title(cfg), font=lv.font_montserrat_24, color=COLORS["accent"])
+        light = AirQualityLight(card.content_parent(), diameter=58)
+        card.place(light)
+        parts = {
+            "kind": "hub_air_quality", "cfg": cfg, "slot": self._hub_slot(cfg),
+            "title": title, "title_text": None, "last": None,
+            "light": light,
+            "value": card.add_label("--", font=lv.font_montserrat_48, color=COLORS["fg"]),
+            "msg": card.add_label("", font=lv.font_montserrat_16, color=COLORS["fg_faint"]),
+        }
+        self._parts[cfg["id"]] = parts
+        self._paint_hub_widget(parts)
 
-    def _build_air_quality_ext5(self, card, cfg):
-        self._build_air_quality_ext(card, cfg, 4)
+    def refresh_hub_widgets(self):
+        """Vom Hub-Task (main.py) nach jeder Abfragerunde aufgerufen."""
+        for parts in self._parts.values():
+            kind = parts["kind"]
+            try:
+                if kind in ("hub_climate", "hub_air_quality"):
+                    self._paint_hub_widget(parts)
+                elif kind in HUB_TILE_KINDS:
+                    self._paint_hub_tile(parts)
+            except Exception as e:
+                print("Hub-Kachel-Update fehlgeschlagen (%s):" % kind, e)
+
+    # ---- Weitere SensorHub-Kacheln (Nutzerwunsch): Lärm, Bewegung,
+    # Kälteanlage, Energie, Hub-System, Differenzdruck-Wert. Alle nach
+    # demselben Muster: optionale große "Hero"-Zahl plus einige Textzeilen,
+    # befüllt aus cm4_hub.section(...) - kein eigener Abruf. Die Zeilen-
+    # Inhalte entstehen in _hub_tile_lines(), das Zeichnen ist generisch.
+    def _build_hub_tile(self, card, cfg, kind):
+        import cm4_hub  # noqa: F401 (früh laden, Fehler beim Aufbau statt im Timer)
+        spec = HUB_TILE_KINDS[kind]
+        card.add_title(cfg.get("title") or spec["title"], font=lv.font_montserrat_24, color=COLORS["accent"])
+        row_span = cfg.get("_row_span", 1)
+        hero = None
+        if spec["hero"]:
+            hero = card.add_label("--", font=lv.font_montserrat_48, color=COLORS["fg"])
+        n_lines = spec["lines"] if row_span <= 1 else spec["lines_tall"]
+        lines = [card.add_label("", font=lv.font_montserrat_24,
+                                color=COLORS["fg_dim"] if i else COLORS["fg"])
+                 for i in range(n_lines)]
+        parts = {"kind": kind, "cfg": cfg, "hero": hero, "lines": lines,
+                 "tall": row_span > 1 or cfg.get("_col_span", 1) > 1, "last": None}
+        self._parts[cfg["id"]] = parts
+        self._paint_hub_tile(parts)
+
+    def _build_hub_noise(self, card, cfg):
+        self._build_hub_tile(card, cfg, "hub_noise")
+
+    def _build_hub_motion(self, card, cfg):
+        self._build_hub_tile(card, cfg, "hub_motion")
+
+    def _build_hub_cooling(self, card, cfg):
+        self._build_hub_tile(card, cfg, "hub_cooling")
+
+    def _build_hub_energy(self, card, cfg):
+        self._build_hub_tile(card, cfg, "hub_energy")
+
+    def _build_hub_system(self, card, cfg):
+        self._build_hub_tile(card, cfg, "hub_system")
+
+    def _build_hub_diff(self, card, cfg):
+        self._build_hub_tile(card, cfg, "hub_diff")
+
+    def _paint_hub_tile(self, parts):
+        from ascii_text import to_ascii
+        hero, lines = _hub_tile_lines(parts["kind"], len(parts["lines"]), parts["tall"])
+        key = (hero, tuple(lines))
+        if key == parts["last"]:
+            return
+        parts["last"] = key
+        if parts["hero"] is not None:
+            text, color = hero or ("--", "fg_faint")
+            parts["hero"].set_text(to_ascii(text))
+            parts["hero"].set_style_text_color(_hex(COLORS[color]), 0)
+        for i, label in enumerate(parts["lines"]):
+            text, color = lines[i] if i < len(lines) else ("", "fg_dim")
+            label.set_text(to_ascii(text))
+            label.set_style_text_color(_hex(COLORS[color]), 0)
+
+    def _paint_hub_widget(self, parts):
+        import cm4_hub
+        from ascii_text import to_ascii
+        r = cm4_hub.reading(parts["slot"])
+        # Titel nachziehen, sobald der Hub den Sensornamen liefert (beim
+        # Aufbau direkt nach dem Boot ist er oft noch unbekannt)
+        if not parts["cfg"].get("title"):
+            text = r.get("name") or ""
+            if text and text != parts["title_text"]:
+                parts["title_text"] = text
+                parts["title"].set_text(to_ascii(text).upper())
+        key = tuple(r.get(k) for k in ("ok", "msg", "temp_c", "humidity", "pressure_hpa", "iaq_score"))
+        if key == parts["last"]:
+            return   # unverändert - nicht neu zeichnen
+        parts["last"] = key
+        iaq_score = r.get("iaq_score") if r.get("ok") else None
+
+        if parts["kind"] == "hub_air_quality":
+            parts["light"].set_score(iaq_score)
+            if iaq_score is not None:
+                parts["value"].set_text(STRINGS["air_quality.value_line"] % iaq_score)
+                parts["msg"].set_text("")
+            else:
+                parts["value"].set_text("--")
+                parts["msg"].set_text(to_ascii(r.get("msg") or "") if not r.get("ok") else "")
+            return
+
+        if not r.get("ok"):
+            parts["temp"].set_text("--")
+            parts["humidity"].set_text("--")
+            parts["pressure"].set_text("--")
+            parts["iaq"].set_text(to_ascii(r.get("msg") or STRINGS["mm.climate_ext.unavailable"]))
+            parts["iaq"].set_style_text_color(_hex(COLORS["fg_faint"]), 0)
+            return
+        t, h, p = r.get("temp_c"), r.get("humidity"), r.get("pressure_hpa")
+        parts["temp"].set_text("%.1f°C" % t if t is not None else "--")
+        parts["humidity"].set_text("%.0f%% rH" % h if h is not None else "--")
+        parts["pressure"].set_text("%.0f hPa" % p if p is not None else "--")
+        if iaq_score is not None:
+            parts["iaq"].set_text(STRINGS["iaq.value_line"] % iaq_score)
+            level = score_to_level(iaq_score)
+            parts["iaq"].set_style_text_color(_hex(COLORS[LEVEL_COLOR_KEY[level]]), 0)
+        else:
+            parts["iaq"].set_text(STRINGS["iaq.calibrating"])
+            parts["iaq"].set_style_text_color(_hex(COLORS["fg_faint"]), 0)
 
     # ---- Akustik (Schallpegel-Ampel) ----
     def _build_acoustic(self, card, cfg):
@@ -663,6 +853,32 @@ class DashboardScreen(WidgetCatalogScreen):
                     # Wetter/Klima zeigen bei fehlendem Wert auch nur "--").
                     parts["value"].set_text("--")
 
+            elif kind == "climate_ext_hist":
+                idx = parts["ext_idx"]
+                src_cfg = (self.external_sources_cfg[idx]
+                           if idx < len(self.external_sources_cfg) else {})
+                buf = (self.external_histories[idx]._buf
+                       if idx < len(self.external_histories) else [])
+                if not (src_cfg.get("base_url") and src_cfg.get("enabled")) or not buf:
+                    parts["temp"].set_text("--")
+                    parts["humidity"].set_text("--")
+                    parts["pressure"].set_text("--")
+                    parts["iaq"].set_text(STRINGS["mm.climate_ext.unavailable"] if not buf else "--")
+                    parts["iaq"].set_style_text_color(_hex(COLORS["fg_faint"]), 0)
+                    continue
+                v = buf[-1][1]
+                t, h, p = v.get("temp_c"), v.get("humidity"), v.get("pressure_hpa")
+                parts["temp"].set_text("%.1f°C" % t if t is not None else "--")
+                parts["humidity"].set_text("%.0f%% rH" % h if h is not None else "--")
+                parts["pressure"].set_text("%.0f hPa" % p if p is not None else "--")
+                iaq_score = v.get("iaq_score")
+                if iaq_score is not None:
+                    parts["iaq"].set_text(STRINGS["iaq.value_line"] % iaq_score)
+                    parts["iaq"].set_style_text_color(_hex(COLORS[LEVEL_COLOR_KEY[score_to_level(iaq_score)]]), 0)
+                else:
+                    parts["iaq"].set_text("--")
+                    parts["iaq"].set_style_text_color(_hex(COLORS["fg_faint"]), 0)
+
             elif kind == "air_quality_ext":
                 # AUDIT-FIX (Nutzerwunsch: Ampel-Kachel auch für Extern 1/2)
                 # - kein eigener Fetch hier, nur Lesen des jüngsten Eintrags
@@ -849,3 +1065,166 @@ class DashboardScreen(WidgetCatalogScreen):
                     peak_ratio=accel_reading.quake.get("peak_ratio"),
                     last_event_ts=accel_reading.quake.get("last_event_ts"),
                 )
+
+
+# ---------------------------------------------------------------------------
+# Weitere CM4-SensorHub-Kacheln (siehe DashboardScreen._build_hub_tile)
+# hero: große Zahl oben (48 pt) ja/nein; lines: Textzeilen bei 1 Zeile
+# Kachelhöhe, lines_tall: bei 2 Zeilen Kachelhöhe (row_span 2).
+# ---------------------------------------------------------------------------
+HUB_TILE_KINDS = {
+    "hub_noise":   {"title": "Laerm (Hub)",        "hero": True,  "lines": 2, "lines_tall": 4},
+    "hub_motion":  {"title": "Erschuetterung (Hub)", "hero": True, "lines": 3, "lines_tall": 5},
+    "hub_cooling": {"title": "Kaelteanlage",        "hero": False, "lines": 5, "lines_tall": 10},
+    "hub_energy":  {"title": "Energie (Hub)",       "hero": True,  "lines": 2, "lines_tall": 6},
+    "hub_system":  {"title": "SensorHub",           "hero": True,  "lines": 3, "lines_tall": 5},
+    "hub_diff":    {"title": "Differenzdruck (Hub)", "hero": True, "lines": 3, "lines_tall": 4},
+}
+
+
+def _f(v, n=1, unit=""):
+    if v is None:
+        return "--"
+    return ("%%.%df" % n) % v + unit
+
+
+def _dur(seconds):
+    if seconds is None:
+        return "--"
+    seconds = int(seconds)
+    if seconds < 3600:
+        return "%d min" % (seconds // 60)
+    if seconds < 86400:
+        return "%dh %02dm" % (seconds // 3600, (seconds % 3600) // 60)
+    return "%dd %dh" % (seconds // 86400, (seconds % 86400) // 3600)
+
+
+def _hub_tile_lines(kind, n_lines, tall):
+    """-> (hero, [zeilen]) mit hero/zeile = (text, COLORS-Schlüssel).
+    Reine Funktion (ohne LVGL) - unter CPython testbar."""
+    import cm4_hub
+    name = {"hub_noise": "noise", "hub_motion": "motion", "hub_cooling": "cooling",
+            "hub_energy": "energy", "hub_system": "system", "hub_diff": "diff"}[kind]
+    d = cm4_hub.section(name)
+    if d.get("_offline"):
+        if kind == "hub_system":
+            return ("OFFLINE", "red"), [(d.get("msg") or "", "fg_faint")]
+        return ("--", "fg_faint"), [(d.get("msg") or "", "fg_faint")]
+
+    if kind == "hub_noise":
+        if not d.get("present") or not d.get("ok"):
+            return ("--", "fg_faint"), [(d.get("msg") or "Kein Mikrofon am Hub", "fg_faint")]
+        db = d["db"]
+        warn, alert = d.get("warn_db") or 70, d.get("alert_db") or 85
+        color = "red" if db >= alert else ("amber" if db >= warn else "up")
+        lines = [("Spitze %s  Leq %s dB" % (_f(d.get("peak_db"), 0), _f(d.get("leq"), 0)), "fg_dim")]
+        if d.get("min") is not None:
+            lines.append(("Min %s  Max %s dB" % (_f(d.get("min"), 0), _f(d.get("max"), 0)), "fg_faint"))
+        lines.append(("Warn %s / Alarm %s dB" % (_f(warn, 0), _f(alert, 0)), "fg_faint"))
+        return ("%.0f dB" % db, color), lines
+
+    if kind == "hub_motion":
+        if not d.get("present"):
+            return ("--", "fg_faint"), [("Kein Beschleunigungs-", "fg_faint"), ("sensor am Hub", "fg_faint")]
+        alarm = d.get("alarm_active") or d.get("triggered")
+        hero = ("ALARM", "red") if alarm else ("RUHIG", "up")
+        lines = [("Abweichung %s g" % _f(d.get("deviation_g"), 3), "fg_dim"),
+                 ("STA/LTA %s / %s" % (_f(d.get("ratio"), 1), _f(d.get("trigger_ratio"), 1)),
+                  "amber" if (d.get("ratio") or 0) >= 0.7 * (d.get("trigger_ratio") or 99) else "fg_dim")]
+        events = d.get("events") or 0
+        age = d.get("last_event_age_s")
+        lines.append(("Ereign. %d%s" % (events, (", vor %s" % _dur(age).replace(" ", "")) if age is not None else ""), "fg_faint"))
+        lines.append(("Spitze STA/LTA %s" % _f(d.get("peak_ratio"), 1), "fg_faint"))
+        lines.append(("Betrag %s g" % _f(d.get("magnitude_g"), 3), "fg_faint"))
+        return hero, lines
+
+    if kind == "hub_cooling":
+        inp = d.get("inputs") or {}
+
+        def v(key, n=1):
+            i = inp.get(key) or {}
+            return _f(i.get("value"), n) if i.get("ok") else "--"
+        if not d.get("present"):
+            msg = (inp.get("hp") or {}).get("msg") or "Keine Messumformer am Hub"
+            return None, [("Keine Messwerte", "fg_faint"), (msg, "fg_faint")]
+        lines = [
+            ("HD %s  ND %s bar" % (v("hp"), v("lp")), "fg"),
+            ("T0 %s  Tc %s C" % (_f(d.get("t_evap")), _f(d.get("t_cond"))), "fg_dim"),
+            ("SH %s  SC %s K" % (_f(d.get("superheat")), _f(d.get("subcooling"))), _sh_color(d.get("superheat"))),
+            ("Wasser %s / %s C" % (v("t_water1"), v("t_water2")), "fg_dim"),
+            ("Wasser dT %s K" % _f(d.get("water_dt")), "fg_dim"),
+        ]
+        if tall:
+            lines += [
+                ("Sauggas %s C" % v("t_suction"), "fg_faint"),
+                ("Fluessigkeit %s C" % v("t_liquid"), "fg_faint"),
+                ("pW %s / %s bar" % (v("p_water1", 2), v("p_water2", 2)), "fg_faint"),
+                ("Wasser dp %s bar" % _f(d.get("water_dp"), 2), "fg_faint"),
+                ("Kaeltemittel %s" % (d.get("refrigerant") or "--"), "fg_faint"),
+            ]
+        return None, lines
+
+    if kind == "hub_energy":
+        if not d.get("enabled") or not d.get("present"):
+            return ("--", "fg_faint"), [(d.get("msg") or "Kein Energiezaehler", "fg_faint")]
+        meters = d.get("meters") or []
+        if not meters:
+            return ("--", "fg_faint"), [(d.get("msg") or "Keine Zaehlerwerte", "fg_faint")]
+        if len(meters) == 1:
+            m = meters[0]
+            return (_f(m.get("power_w"), 0, " W"), "fg"), [
+                ("%s kWh" % _f(m.get("energy_kwh"), 1), "fg_dim"),
+                ("%s V  %s A" % (_f(m.get("voltage_v"), 0), _f(m.get("current_a"), 1)), "fg_faint")]
+        total = sum(m["power_w"] for m in meters if m.get("power_w") is not None)
+        return ("%.0f W" % total, "fg"), [
+            ("%s: %s" % (m["name"], _f(m.get("power_w"), 0, " W")), "fg_dim") for m in meters]
+
+    if kind == "hub_system":
+        hero = ("ONLINE", "up") if not d.get("booting") else ("START", "amber")
+        net = d.get("net_mode") or "--"
+        lines = [("Laufzeit %s" % _dur(d.get("uptime_s")), "fg_dim"),
+                 ("CPU %s C" % _f(d.get("cpu_temp_c")), _temp_color(d.get("cpu_temp_c"))),
+                 ("%s %s" % (net, d.get("ip") or "--"), "fg_faint")]
+        if tall:
+            lines.append(("I2C %s, %s Sensoren" % ("ok" if d.get("i2c_ok") else "Fehler",
+                                                   d.get("i2c_sensors") if d.get("i2c_sensors") is not None else "--"),
+                          "fg_faint" if d.get("i2c_ok") else "amber"))
+            if d.get("rssi") is not None:
+                lines.append(("WLAN %s dBm" % _f(d.get("rssi"), 0), "fg_faint"))
+            else:
+                lines.append(("Abfrage alle %s s" % _f(d.get("poll_interval_s"), 0), "fg_faint"))
+        return hero, lines
+
+    # hub_diff
+    if not d.get("ok"):
+        return ("--", "fg_faint"), [(d.get("msg") or "Keine Differenzdruck-Werte", "fg_faint")]
+    lines = [("%s - %s" % (d.get("a") or "?", d.get("b") or "?"), "fg_dim")]
+    if d.get("avg") is not None:
+        lines.append(("Mittel %s (%s/%s)" % (_f(d.get("avg")), _f(d.get("min"), 0), _f(d.get("max"), 0)), "fg_faint"))
+    lines.append(("dT %sK  dRH %s%%" % (_f(d.get("dt_c"), 2), _f(d.get("dh_pct"))), "fg_faint"))
+    return ("%+.1f Pa" % d["dp_pa"], "fg"), lines
+
+
+def _sh_color(superheat):
+    # Überhitzung: unter 3 K Gefahr von Flüssigkeitsschlag, über 15 K ineffizient
+    if superheat is None:
+        return "fg_dim"
+    if superheat < 3:
+        return "red"
+    if superheat > 15:
+        return "amber"
+    return "up"
+
+
+def _temp_color(t):
+    if t is None:
+        return "fg_dim"
+    return "red" if t >= 75 else ("amber" if t >= 65 else "fg_dim")
+
+
+def _ext_index(sensor):
+    """'ext3' -> 2 (Index in external_sources/external_histories)."""
+    try:
+        return max(0, min(4, int(sensor[3:]) - 1))
+    except (TypeError, ValueError):
+        return 0

@@ -59,8 +59,11 @@ _DEFAULT_DASHBOARD_WIDGETS = [
      "symbols": ["bitcoin", "ethereum"], "currency": "usd"},
     {"id": "quote", "type": "quote", "position": "r2-c3", "enabled": True},
     {"id": "env_sensor", "type": "env_sensor_mirror", "position": "r2-c4", "enabled": True},
-    {"id": "climate", "type": "climate", "position": "r3-c1", "enabled": True},
-    {"id": "air_quality", "type": "air_quality", "position": "r3-c2", "enabled": True},
+    # Klima/Luftqualität: Quelle im Feld "sensor" ("internal" = Tab5-BME688,
+    # "ext1".."ext5", "hub1".."hub9", bei Klima auch "url") - weitere
+    # Kacheln mit anderer Quelle über "+ Kachel hinzufügen" im Editor.
+    {"id": "climate", "type": "climate", "position": "r3-c1", "enabled": True, "sensor": "internal"},
+    {"id": "air_quality", "type": "air_quality", "position": "r3-c2", "enabled": True, "sensor": "internal"},
     {"id": "atom1_switches", "type": "relay_pair", "position": "r3-c3",
      "board_index": 0, "labels": ["Licht", "Steckdose"], "enabled": True},
     {"id": "atom2_switches", "type": "relay_pair", "position": "r3-c4",
@@ -89,8 +92,6 @@ _DEFAULT_DASHBOARD_WIDGETS = [
     {"id": "air_quality_mirror", "type": "air_quality_mirror", "position": "r1-c1", "enabled": False,
      "location": "Hamburg", "latitude": 53.5511, "longitude": 9.9937},
     {"id": "equalizer", "type": "equalizer", "position": "r1-c1", "enabled": False},
-    {"id": "climate_ext", "type": "climate_ext", "position": "r1-c1", "enabled": False,
-     "base_url": "http://192.168.1.30"},
     {"id": "pc_status", "type": "pc_status", "position": "r1-c1", "enabled": False,
      "base_url": "http://192.168.1.100:80"},
     {"id": "acceleration", "type": "acceleration", "position": "r1-c1", "enabled": False,
@@ -122,19 +123,11 @@ _DEFAULT_DASHBOARD_WIDGETS = [
      "items": [{"text": "Beispiel-Eintrag", "done": False}]},
     {"id": "logo", "type": "logo", "position": "r1-c1", "enabled": False,
      "file": "logo1.bin", "col_span": 1},
-    # AUDIT-FIX (Nutzer-Meldung: "ich kann das widget noch nicht sehen") -
-    # anders als bei den Diagramm-Widgets (eigener "+"-Mechanismus in
-    # dashboard.js, siehe addChartRow()) gibt es für "normale" Widget-
-    # Typen KEIN dynamisches Hinzufügen im Editor - ein Typ taucht dort
-    # nur als (zunächst deaktivierte) Zeile auf, wenn er hier im festen
-    # Katalog steht (_migrate_widget_fields() zieht fehlende Einträge bei
-    # JEDEM config.load() automatisch in bereits gespeicherte Dashboard-
-    # Profile nach). Diese drei neuen Widget-Typen fehlten hier bisher.
-    {"id": "air_quality_ext1", "type": "air_quality_ext1", "position": "r1-c1", "enabled": False},
-    {"id": "air_quality_ext2", "type": "air_quality_ext2", "position": "r1-c1", "enabled": False},
-    {"id": "air_quality_ext3", "type": "air_quality_ext3", "position": "r1-c1", "enabled": False},
-    {"id": "air_quality_ext4", "type": "air_quality_ext4", "position": "r1-c1", "enabled": False},
-    {"id": "air_quality_ext5", "type": "air_quality_ext5", "position": "r1-c1", "enabled": False},
+    # Feste Katalog-Einträge: ein Typ taucht im Editor als (zunächst
+    # deaktivierte) Zeile auf, weil er hier steht (_migrate_widget_fields()
+    # zieht fehlende Einträge bei jedem config.load() nach). Beliebig oft
+    # verwendbare Typen (Diagramme, Klima/Luftqualität mit anderer Quelle,
+    # SensorHub-Kacheln, HA) kommen stattdessen über "+ Kachel hinzufügen".
     {"id": "wled_light", "type": "wled_light", "position": "r1-c1", "enabled": False},
     # Lärmpegel (Nutzerwunsch, Noise-Level-Anzeige aus dem Core2-Projekt) -
     # aktualisiert sich sekündlich, solange das Widget auf dem aktiven
@@ -202,6 +195,19 @@ DEFAULTS = {
         # /api/data ohne Web-UI-Passwort erlauben (wie beim Core2, für den
         # Tracker) - enthält nur Messwerte.
         "api_data_public": False,
+    },
+    # CM4Stack SensorHub als zusätzliche Datenquelle (siehe cm4_hub.py) -
+    # liefert unter <base_url>/api/data bis zu 9 BME688-Slots plus
+    # Differenzdruck. Die Sensoren sind im Dashboard-Editor als Quelle
+    # "SensorHub ..." für Diagramme, Gauge, Hub-Klima- und Hub-
+    # Luftqualitäts-Kacheln wählbar. Wirkt ohne Neustart.
+    "cm4_hub": {
+        "enabled": False,
+        "base_url": "",            # z.B. "http://192.168.1.105" oder komplette URL
+        "api_path": "/api/data",   # gilt, wenn base_url keinen Pfad enthält
+        "poll_interval_s": 10,
+        "timeout_s": 5,
+        "offline_after_s": 60,
     },
     "general": {
         # Für die Uhr (widgets/clock_widget.py) und den Kalender
@@ -436,9 +442,59 @@ def load():
     _migrate_atom_switches_to_relay_pairs(cfg)
     _migrate_dashboard_profiles(cfg)
     _migrate_missing_dashboards(cfg)
+    _migrate_sensor_tiles(cfg)
     _migrate_widget_fields(cfg)
     _drop_obsolete_keys(cfg)
     return cfg
+
+
+# Alte, nach Quelle getrennte Kachel-Typen -> zusammengefasste Typen
+# "climate"/"air_quality" mit Quelle im Feld "sensor" (Aufräumen).
+_LEGACY_SENSOR_TILES = {
+    "climate_ext": ("climate", "url"),
+    "hub_climate": ("climate", None),        # sensor ("hubN") bleibt
+    "hub_air_quality": ("air_quality", None),
+    "air_quality_ext1": ("air_quality", "ext1"),
+    "air_quality_ext2": ("air_quality", "ext2"),
+    "air_quality_ext3": ("air_quality", "ext3"),
+    "air_quality_ext4": ("air_quality", "ext4"),
+    "air_quality_ext5": ("air_quality", "ext5"),
+}
+_OLD_CLIMATE_EXT_DEFAULT_URL = "http://192.168.1.30"
+
+
+def _migrate_sensor_tiles(cfg):
+    """Stellt alte Kachel-Typen auf die zusammengefassten Typen um
+    (idempotent). Nie benutzte, deaktivierte Platzhalter (Luftqualität
+    Extern 1-5, Raumklima Extern mit der Beispiel-Adresse) werden dabei
+    entfernt - sie wären sonst nur Ballast im Editor; jede aktive oder
+    vom Nutzer eingerichtete Kachel bleibt erhalten."""
+    for profile in (cfg.get("screens", {}) or {}).get("dashboards", []) or []:
+        widgets = profile.get("widgets") or []
+        kept = []
+        for w in widgets:
+            wtype = w.get("type")
+            if wtype in ("climate", "air_quality") and not w.get("sensor"):
+                w["sensor"] = "internal"
+            legacy = _LEGACY_SENSOR_TILES.get(wtype)
+            if legacy is None:
+                kept.append(w)
+                continue
+            new_type, sensor = legacy
+            unused = not w.get("enabled") and (
+                wtype.startswith("air_quality_ext")
+                or (wtype == "climate_ext" and (w.get("base_url") or "") in ("", _OLD_CLIMATE_EXT_DEFAULT_URL)))
+            if unused:
+                continue
+            w["type"] = new_type
+            if sensor is not None:
+                w["sensor"] = sensor
+            elif not w.get("sensor"):
+                w["sensor"] = "hub1"
+            if wtype == "climate_ext" and w.get("title") == "RAUMKLIMA EXT.":
+                del w["title"]
+            kept.append(w)
+        profile["widgets"] = kept
 
 
 def _drop_obsolete_keys(cfg):

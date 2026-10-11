@@ -49,13 +49,54 @@ def _hex(color_hex):
     return lv.color_hex(int(color_hex.lstrip("#"), 16))
 
 
+# Dashboard-Tabs (Nutzerwunsch: direkt zwischen den Dashboards wechseln,
+# ohne jedes Mal das Burger-Menü zu öffnen) - mittig in der Statusleiste.
+# 4 x 180px + 3 x 10px Abstand = 750px -> x = 265..1015, also deutlich
+# frei vom Burger-Icon links (inkl. erweiterter Trefferzone bis ~88px)
+# und von WLAN/Akku rechts (ab 1140px).
+TAB_WIDTH = 180
+TAB_HEIGHT = 34
+TAB_GAP = 10
+TAB_MAX = 4
+
+
+def _set_label_dots(label):
+    # Zu lange Profilnamen mit "..." kürzen statt über den Tab
+    # hinauszulaufen. LVGL 9: lv.label.LONG_MODE.DOTS, ältere Bindings:
+    # lv.label.LONG.DOT (gleiche Logik wie widget_catalog._set_label_dots).
+    for attr, name in (("LONG_MODE", "DOTS"), ("LONG", "DOT"), ("LONG", "DOTS")):
+        group = getattr(lv.label, attr, None)
+        mode = getattr(group, name, None) if group is not None else None
+        if mode is not None:
+            try:
+                label.set_long_mode(mode)
+                return
+            except Exception:
+                pass
+
+
+def _tab_font():
+    # 20px passt gut in die 44px hohe Leiste; nicht jede Firmware hat
+    # jede Montserrat-Größe einkompiliert -> auf 16 zurückfallen.
+    for name in ("font_montserrat_20", "font_montserrat_18", "font_montserrat_16"):
+        font = getattr(lv, name, None)
+        if font is not None:
+            return font
+    return lv.font_montserrat_16
+
+
 class StatusBar:
     """
     on_menu_pressed: Callback ohne Argumente, aufgerufen beim Antippen des
     Burger-Icons (öffnet burger_menu.py - noch nicht Teil dieses Pakets).
+    tabs: optionale Liste von {"id","name"} (die Dashboard-Profile) - wird
+    als Tab-Leiste mittig in der Statusleiste angezeigt (max. 4).
+    active_tab_id: id des aktuell angezeigten Profils (wird hervorgehoben).
+    on_tab_selected: Callback(profile_id) beim Antippen eines ANDEREN Tabs.
     """
 
-    def __init__(self, parent, on_menu_pressed=None):
+    def __init__(self, parent, on_menu_pressed=None, tabs=None,
+                 active_tab_id=None, on_tab_selected=None):
         if not _HAS_LVGL:
             raise RuntimeError("StatusBar benötigt lvgl/m5ui (nur auf der Tab5 verfügbar)")
 
@@ -125,8 +166,81 @@ class StatusBar:
         self.battery_icon.set_pos(1200, 20)
         self.battery_icon.set_style_text_color(_hex(COLORS["fg"]), 0)
 
+        self._tab_switching = False
+        self.tab_buttons = []
+        if tabs and on_tab_selected is not None and len(tabs) >= 2:
+            self._build_tabs(tabs[:TAB_MAX], active_tab_id, on_tab_selected)
+
         self.set_wifi_connected(False)
         self.set_battery(100)
+
+    def _build_tabs(self, tabs, active_tab_id, on_tab_selected):
+        count = len(tabs)
+        total_w = count * TAB_WIDTH + (count - 1) * TAB_GAP
+        x = (1280 - total_w) // 2
+        y = (BAR_HEIGHT - TAB_HEIGHT) // 2
+        font = _tab_font()
+
+        for tab in tabs:
+            pid = tab["id"]
+            active = (pid == active_tab_id)
+
+            btn = lv.obj(self.bar)
+            btn.set_size(TAB_WIDTH, TAB_HEIGHT)
+            btn.set_pos(x, y)
+            btn.set_style_radius(8, 0)
+            btn.set_style_pad_all(0, 0)
+            btn.remove_flag(lv.obj.FLAG.SCROLLABLE)
+            btn.set_style_border_width(1, 0)
+            if active:
+                # Aktiver Tab: gefüllt in Akzentfarbe (wie die Buttons im
+                # Burger-Menü), Text in Hintergrundfarbe für Kontrast.
+                btn.set_style_bg_color(_hex(COLORS["accent"]), 0)
+                btn.set_style_bg_opa(255, 0)
+                btn.set_style_border_color(_hex(COLORS["accent"]), 0)
+                text_color = COLORS["bg"]
+            else:
+                btn.set_style_bg_opa(0, 0)
+                btn.set_style_border_color(_hex(COLORS["fg_faint"]), 0)
+                text_color = COLORS["fg_dim"]
+
+            label = lv.label(btn)
+            label.set_text(tab.get("name", pid))
+            label.set_style_text_font(font, 0)
+            label.set_style_text_color(_hex(text_color), 0)
+            label.set_width(TAB_WIDTH - 16)
+            _set_label_dots(label)
+            try:
+                label.set_style_text_align(lv.TEXT_ALIGN.CENTER, 0)
+            except Exception:
+                pass
+            label.center()
+
+            if not active:
+                btn.add_flag(lv.obj.FLAG.CLICKABLE)
+                # Etwas großzügigere Trefferzone nach oben/unten, ohne die
+                # Nachbar-Tabs zu überlappen (Abstand 10px -> max. 5px).
+                btn.set_ext_click_area(5)
+                btn.add_event_cb(self._make_tab_handler(pid, on_tab_selected),
+                                 lv.EVENT.CLICKED, None)
+
+            self.tab_buttons.append(btn)
+            x += TAB_WIDTH + TAB_GAP
+
+    def _make_tab_handler(self, profile_id, on_tab_selected):
+        # Gleicher Ablauf wie die Profil-Buttons im Burger-Menü: der
+        # Callback baut den kompletten Screen (inkl. dieser Statusleiste)
+        # per destroy()/page.clean() neu auf. Danach dürfen hier KEINE
+        # LVGL-Objekte dieser Leiste mehr angefasst werden.
+        # _tab_switching verhindert, dass ein Doppel-Tipp zwei Wechsel
+        # hintereinander auf einem halb abgebauten Screen auslöst.
+        @lvgl_safe_callback(label="Dashboard-Tab")
+        def _handler(e):
+            if self._tab_switching:
+                return
+            self._tab_switching = True
+            on_tab_selected(profile_id)
+        return _handler
 
     def set_wifi_connected(self, connected):
         color = COLORS["fg"] if connected else COLORS["fg_faint"]

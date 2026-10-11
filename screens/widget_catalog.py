@@ -41,6 +41,7 @@ import time
 
 import widget_sources
 import fetch_worker
+import cm4_hub
 try:
     import ujson as json
 except ImportError:
@@ -213,14 +214,18 @@ SPAN_LIMITS = {"news": 4, "compliments": 4, "quote": 4, "clock": 2, "todo": 2, "
                # automatisch MEHR Container gleichzeitig, nur mehr Platz pro
                # Zeile/insgesamt.
                "bar_chart": 2, "line_chart": 2, "wled_light": 2, "server_status": 2,
-               "noise_level": 2, "dc_monitor": 2, "gauge": 2}
+               "noise_level": 2, "dc_monitor": 2, "gauge": 2,
+               # CM4-SensorHub-Kacheln: Kälteanlage/Energie dürfen 2 breit sein
+               "hub_cooling": 2, "hub_energy": 2}
 # Analoge Begrenzung für row_span (Nutzerwunsch: Notiz-Widget soll auch
 # nach unten 2 Kacheln nutzen dürfen) - eigenständig von SPAN_LIMITS
 # (Spalten), da beide Richtungen unabhängig sinnvoll sein können. Andere
 # Typen bleiben bei der Standardhöhe von 1 Zeile (kein Eintrag hier =
 # Limit 1, siehe _build_widget()).
 ROW_SPAN_LIMITS = {"todo": 2, "bar_chart": 2, "line_chart": 2, "wled_light": 2, "server_status": 2,
-                    "pressure_diff": 2, "noise_level": 2, "dc_monitor": 2, "gauge": 2}
+                    "pressure_diff": 2, "noise_level": 2, "dc_monitor": 2, "gauge": 2,
+                    "hub_noise": 2, "hub_motion": 2, "hub_cooling": 2, "hub_energy": 2,
+                    "hub_system": 2, "hub_diff": 2}
 
 # ---------------------------------------------------------------------------
 # Diagramm-Widgets (Balken-/Liniendiagramm, Nutzerwunsch) - konfigurierbar
@@ -546,7 +551,8 @@ def _sign(x):
 class WidgetCatalogScreen:
     def __init__(self, screen_config, api_client, air_sensor_manager=None,
                  accel_source=None, parent=None, on_menu_pressed=None,
-                 wled_devices=None):
+                 wled_devices=None, dashboard_tabs=None, active_tab_id=None,
+                 on_tab_selected=None):
         if not _HAS_LVGL:
             raise RuntimeError("WidgetCatalogScreen benötigt lvgl/m5ui (nur auf der Tab5 verfügbar)")
 
@@ -565,7 +571,12 @@ class WidgetCatalogScreen:
         self.screen = parent or lv.obj()
         self.screen.set_style_bg_color(_hex(COLORS["bg"]), 0)
 
-        self.status_bar = StatusBar(self.screen, on_menu_pressed=on_menu_pressed)
+        # dashboard_tabs/active_tab_id/on_tab_selected: Tab-Leiste mittig
+        # in der Statusleiste zum direkten Dashboard-Wechsel (siehe
+        # widgets/status_bar.py::_build_tabs). Alle None -> keine Tabs.
+        self.status_bar = StatusBar(self.screen, on_menu_pressed=on_menu_pressed,
+                                    tabs=dashboard_tabs, active_tab_id=active_tab_id,
+                                    on_tab_selected=on_tab_selected)
 
         self.grid = GridLayout.from_config(screen_config)
         self._parts = {}       # widget id -> {"kind":..., <lvgl elemente>}
@@ -2340,7 +2351,12 @@ class WidgetCatalogScreen:
         metric_key = cfg.get("metric")
         metric_label = STRINGS.get("mm.chart.metric." + str(metric_key), metric_key or "")
         source = cfg.get("sensor", "internal")
-        source_label = STRINGS.get("mm.chart.source." + source, source)
+        hub_slot = cm4_hub.parse_source(source)
+        if hub_slot is not None:
+            # CM4-SensorHub: Name des Sensors am Hub (z.B. "Inlet")
+            source_label = "Hub " + cm4_hub.slot_label(hub_slot)
+        else:
+            source_label = STRINGS.get("mm.chart.source." + source, source)
         return "%s - %s" % (metric_label, source_label)
 
     # ---- Differenzdruck-Widget (Nutzerwunsch: Luftdruck Extern 1 vs.
@@ -2356,13 +2372,20 @@ class WidgetCatalogScreen:
     def _build_pressure_diff(self, card, cfg):
         self._build_chart_widget(card, cfg, "pressure_diff")
 
-    def _pressure_diff_default_title(self):
+    def _pressure_diff_default_title(self, cfg=None):
+        if cfg is not None and cfg.get("source") == "hub":
+            # Differenzdruck des CM4-SensorHubs (dort eingestellte Sensoren
+            # a/b, Nullabgleich und Umkehrung sind schon eingerechnet)
+            d = cm4_hub.STATE.get("diff") or {}
+            if d.get("a") and d.get("b"):
+                return "dP %s - %s" % (d["a"], d["b"])
+            return STRINGS.get("mm.chart.pressure_diff.hub_title", "Differenzdruck SensorHub")
         return STRINGS.get("mm.chart.pressure_diff.default_title",
                             "Differenzdruck (Extern 1 - Extern 2)")
 
     def _build_chart_widget(self, card, cfg, kind):
         if kind == "pressure_diff":
-            title = cfg.get("title") or self._pressure_diff_default_title()
+            title = cfg.get("title") or self._pressure_diff_default_title(cfg)
         else:
             title = cfg.get("title") or self._chart_default_title(cfg)
         card.add_title(title, font=lv.font_montserrat_24, color=COLORS["accent"])
@@ -2544,7 +2567,11 @@ class WidgetCatalogScreen:
         eingerichtet, noch keine Messung oder aelter als GAUGE_MAX_AGE_S)."""
         source = cfg.get("sensor", "ext1")
         metric = cfg.get("metric", "pressure_bar")
-        if source == "internal":
+        hub_slot = cm4_hub.parse_source(source)
+        if hub_slot is not None:
+            # CM4-SensorHub (siehe cm4_hub.py) - eigener RAM-Verlauf je Slot
+            hist = cm4_hub.history(hub_slot) if cm4_hub.reading(hub_slot).get("ok") else None
+        elif source == "internal":
             hist = self.history
         else:
             try:
@@ -2616,7 +2643,13 @@ class WidgetCatalogScreen:
         main.py, siehe dortigen Kommentar)."""
         source = cfg.get("sensor", "internal")
         seconds = min(cfg.get("range_s") or CHART_RANGES_S["1h"], CHART_RANGES_S["6h"])
-        if source == "internal":
+        hub_slot = cm4_hub.parse_source(source)
+        if hub_slot is not None:
+            # CM4-SensorHub (siehe cm4_hub.py) - Verlauf wird vom Hub-Task
+            # befüllt, unabhängig davon, welches Dashboard sichtbar ist.
+            hist = cm4_hub.history(hub_slot)
+            buf = hist._buf if hist is not None else []
+        elif source == "internal":
             buf = self.history._buf if self.history is not None else []
             if self.history_long is not None and self.history_long._buf:
                 fine_cover_s = (buf[-1][0] - buf[0][0]) if len(buf) > 1 else 0
@@ -2761,26 +2794,33 @@ class WidgetCatalogScreen:
         chart = parts["chart"]
         series = parts["series"]
         cfg = parts["cfg"]
-        if diff_history is None:
-            return
         seconds = min(cfg.get("range_s") or CHART_RANGES_S["1h"], CHART_RANGES_S["6h"])
         cutoff = time.time() - seconds
-        raw_rows = [r for r in diff_history._buf if r[0] >= cutoff]
-        if not raw_rows:
-            # Noch kein Messwertpaar im Zeitfenster (Quellen aus/offline oder
-            # gerade erst gestartet) - Diagramm bleibt leer/auf dem letzten Stand.
-            return
+        if cfg.get("source") == "hub":
+            # CM4-SensorHub: dp_pa kommt fertig vom Hub (Nullabgleich und
+            # Umkehrung dort eingestellt), siehe cm4_hub.diff_history.
+            rows = [r for r in cm4_hub.diff_history._buf if r[0] >= cutoff]
+            if not rows:
+                return
+        else:
+            if diff_history is None:
+                return
+            raw_rows = [r for r in diff_history._buf if r[0] >= cutoff]
+            if not raw_rows:
+                # Noch kein Messwertpaar im Zeitfenster (Quellen aus/offline oder
+                # gerade erst gestartet) - Diagramm bleibt leer/auf dem letzten Stand.
+                return
 
-        dc = (config.load_readonly().get("sensor_hub", {}) or {}).get("diff", {}) or {}
-        try:
-            zero = float(dc.get("zero_offset_pa") or 0.0)
-        except (TypeError, ValueError):
-            zero = 0.0
-        sign = -1.0 if dc.get("invert") else 1.0
-        rows = []
-        for ts, vals in raw_rows:
-            raw = vals.get("raw_pa")
-            rows.append((ts, {"dp_pa": (sign * raw - zero) if raw is not None else None}))
+            dc = (config.load_readonly().get("sensor_hub", {}) or {}).get("diff", {}) or {}
+            try:
+                zero = float(dc.get("zero_offset_pa") or 0.0)
+            except (TypeError, ValueError):
+                zero = 0.0
+            sign = -1.0 if dc.get("invert") else 1.0
+            rows = []
+            for ts, vals in raw_rows:
+                raw = vals.get("raw_pa")
+                rows.append((ts, {"dp_pa": (sign * raw - zero) if raw is not None else None}))
 
         x_label = parts.get("x_label")
         if x_label is not None:
@@ -2950,7 +2990,9 @@ class WidgetCatalogScreen:
         due = []
         for widget_id, parts in self._parts.items():
             kind = parts["kind"]
-            if kind in ("clock", "todo", "pc_status", "logo", "bar_chart", "line_chart", "pressure_diff", "gauge"):
+            if kind in ("clock", "todo", "pc_status", "logo", "bar_chart", "line_chart", "pressure_diff", "gauge",
+                        "hub_climate", "hub_air_quality", "hub_noise", "hub_motion", "hub_cooling",
+                        "hub_energy", "hub_system", "hub_diff"):
                 # clock/todo/logo: ticken selbst bzw. sind rein statisch.
                 # pc_status: läuft über einen eigenen, entkoppelten 3s-Task
                 # (siehe update_pc_status() unten/main.py::pc_status_task()),

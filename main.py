@@ -83,6 +83,7 @@ import net_config
 import perf
 import live_stats
 import sensor_hub
+import cm4_hub
 import api_data
 _boot_log("Basis-Module importiert")
 # Hintergrund-Worker EINMAL jetzt anlegen (solange der Speicher noch nicht fragmentiert ist) und
@@ -277,12 +278,10 @@ mic_source.skip_if = lambda: _alarm_playing
 # Balken im Lärmpegel-Widget) - sonst sparen wir die teuerste Rechnung.
 mic_source.bands_wanted = lambda: (dashboard_screen is not None
                                    and dashboard_screen.needs_mic_bands())
-# Der NanoC6-Sensor-Hub ist nicht mehr im Einsatz (und hat keine Web-UI mehr):
-# IMMER aus - auch wenn in einer älteren config.json noch "enabled": true
-# steht. Sonst würden Extern 1/2 im Hub gesucht statt unter ihrer Adresse
-# abgefragt und blieben ohne Messwerte.
-HUB_ENABLED = False
-HUB_MARKER = "hub"
+# Der frühere NanoC6-Sensor-Hub-Betrieb (sensor_hub.py als Datenquelle) ist
+# entfernt (Aufräumen). sensor_hub.py liefert nur noch den nicht
+# blockierenden HTTP-Client und den Zustand für /api/data (api_data.py);
+# der CM4Stack SensorHub läuft separat über cm4_hub.py.
 _noise_cfg = cfg.get("sensor_hub", {}).get("noise", {})
 try:
     mic_source.cal_offset_db = float(_noise_cfg.get("calibration_offset_db", 100.0))
@@ -311,16 +310,6 @@ MAX_EXTERNAL = 5   # wie die fünf Plätze am Core2-SensorHub
 # werden beruecksichtigt, auch falls dort versehentlich mehr stehen.
 # ---------------------------------------------------------------------------
 external_sources_cfg = [dict(s) for s in room_sensor_cfg.get("external_sources", [])[:MAX_EXTERNAL]]
-# Sensor-Hub (sensor_hub.py): Extern 1/2 kommen direkt von den NanoC6 statt
-# über eine eigene Adresse. Markierung "hub" nur in dieser Kopie (nicht in
-# config.json) - so gelten die Quellen überall als konfiguriert, und
-# external_sensor_log_task() liest sie aus dem Hub statt per HTTP.
-if HUB_ENABLED:
-    while len(external_sources_cfg) < 2:
-        external_sources_cfg.append({"name": "Extern %d" % (len(external_sources_cfg) + 1), "enabled": True})
-    for _src in external_sources_cfg:
-        _src["base_url"] = HUB_MARKER
-        _src["enabled"] = True   # Slot 1/2 des Hubs sind immer Extern 1/2
 external_histories = [TieredHistory(keys=HISTORY_KEYS[:4] + ("pressure_bar",)) for _ in external_sources_cfg]
 # Differenzdruck Extern 1 - Extern 2 als ROHWERT in Pa (ohne Nullabgleich
 # und Umkehrung) - das Differenzdruck-Widget wendet Nullpunkt/Umkehrung aus
@@ -450,8 +439,9 @@ try:
     def _build_dashboard_screen():
         global dashboard_screen
         fresh_cfg = config.load()
+        active_profile = _get_active_dashboard_profile(fresh_cfg)
         dashboard_screen = DashboardScreen(
-            screen_config=_get_active_dashboard_profile(fresh_cfg),
+            screen_config=active_profile,
             api_client=api,
             air_sensor_manager=air_sensor_manager,
             accel_source=accel_source,
@@ -471,6 +461,15 @@ try:
             # Geräteliste für alle 3 Dashboards, siehe wled_devices_cfg
             # oben/widget_catalog.py::_build_wled_light().
             wled_devices=wled_devices_cfg,
+            # Tab-Leiste mittig in der Statusleiste (Nutzerwunsch: direkt
+            # zwischen den Dashboards wechseln, ohne Burger-Menü). Gleicher
+            # Wechsel-Pfad wie die Profil-Buttons im Burger-Menü.
+            dashboard_tabs=[
+                {"id": p["id"], "name": p.get("name", p["id"])}
+                for p in fresh_cfg["screens"]["dashboards"]
+            ],
+            active_tab_id=active_profile.get("id"),
+            on_tab_selected=lambda pid: _switch_dashboard_profile(pid),
         )
         web_server.relay_set_from_partner = dashboard_screen.set_relay_state
         web_server.get_widget_snapshot = dashboard_screen.get_snapshot
@@ -911,9 +910,6 @@ async def accel_task():
 # eine genaue STA/LTA-Berechnung) UND vom trägen poll_interval_s-Takt der
 # übrigen Widgets (dashboard_refresh_task() unten).
 # ---------------------------------------------------------------------------
-HUB_NOISE = HUB_ENABLED and bool(cfg.get("sensor_hub", {}).get("noise", {}).get("enabled", True))
-
-
 async def noise_level_task():
     """Lärmpegel-Widget (siehe dashboard.py::_build_noise_level()) im
     kürzeren Takt aktualisieren - NUR solange so ein Widget auf dem
@@ -925,7 +921,7 @@ async def noise_level_task():
         interval_s = 5          # ohne Lärmpegel-Widget nur alle 5s nachsehen
         t0 = time.ticks_ms()
         screen = dashboard_screen
-        if mic_source is not None and (screen is not None or HUB_NOISE):
+        if mic_source is not None and screen is not None:
             try:
                 if screen is not None and screen.has_noise_level():
                     interval_s = screen.noise_level_interval()   # 1s
@@ -937,15 +933,6 @@ async def noise_level_task():
                         t0 = perf.ticks_ms()
                         screen.update_noise_level(reading)
                         perf.add("Laermpegel-Widget zeichnen", t0)
-                elif HUB_NOISE:
-                    # Sensor-Hub: /api/data braucht den Pegel jede Sekunde
-                    # (30-s-Fenster/Leq wie beim Core2), auch ohne Widget
-                    interval_s = 1
-                    t0 = perf.ticks_ms()
-                    reading = await mic_source.read_async()
-                    if reading is not None:
-                        _latest_mic_reading = reading
-                        _record_noise(reading)
             except Exception as e:
                 print("Fehler in noise_level_task():", e)
         # Messung + Berechnung abziehen, damit der Takt wirklich ~1s bleibt
@@ -1273,17 +1260,9 @@ def _api_sensors():
     return out
 
 
-def _record_pressure_diff(hub=False):
+def _record_pressure_diff():
     """Neuen Differenzdruck-Rohwert (Extern 1 - Extern 2, Pa) aufzeichnen,
     sobald beide Quellen einen aktuellen Luftdruck haben."""
-    if hub:
-        # Sensor-Hub: ungerundete Werte nehmen (die Verläufe speichern den
-        # Luftdruck auf 0.01 hPa = 1 Pa gerundet) - gleiche Rechnung wie
-        # sensor_hub.diff() und damit wie /sensors und /api/data
-        s0, s1 = sensor_hub.STATE["sensors"][0], sensor_hub.STATE["sensors"][1]
-        if s0.get("ok") and s1.get("ok") and s0.get("pressure") is not None and s1.get("pressure") is not None:
-            diff_history.add({"raw_pa": round((s0["pressure"] - s1["pressure"]) * 100.0, 2)})
-        return
     if len(external_histories) < 2:
         return
     a = external_histories[0].latest()
@@ -1327,40 +1306,6 @@ def _pressure_diff_info():
     return info
 
 
-async def _external_from_hub():
-    """Sensor-Hub-Betrieb: Extern 1/2 aus sensor_hub.py übernehmen (statt
-    eigener HTTP-Abfragen). Jede Sekunde nachsehen; eine NEUE Messung des
-    NanoC6 (Messzähler "readings") landet sofort im Verlauf, auf der SD-Karte
-    und auf den Kacheln - eine unveränderte Messung wird nicht doppelt
-    eingetragen."""
-    seen_version = None
-    last_readings = [None, None]
-    while True:
-        await asyncio.sleep(1)
-        try:
-            version = sensor_hub.STATE["version"]
-            if version == seen_version:
-                continue
-            seen_version = version
-            changed = False
-            for idx in range(min(2, len(external_sources_cfg))):
-                vals = sensor_hub.slot_values(idx)
-                if not vals.get("ok") or vals.get("readings") == last_readings[idx]:
-                    continue
-                last_readings[idx] = vals.get("readings")
-                values = {k: vals.get(k) for k in ("temp_c", "humidity", "pressure_hpa", "iaq_score")
-                          if vals.get(k) is not None}
-                if not values:
-                    continue
-                external_histories[idx].add(values)
-                changed = True
-            if changed:
-                _record_pressure_diff(hub=True)
-                _push_sensor_display()
-        except Exception as e:
-            print("Fehler beim Übernehmen der Hub-Messwerte:", e)
-
-
 async def external_sensor_log_task():
     """Fragt bis zu 2 externe Core2-MiniDash-BME688-Sensoren (Phase A)
     im Hintergrund-Thread ab (fetch_worker.py, wie die
@@ -1370,9 +1315,6 @@ async def external_sensor_log_task():
     gerade sichtbar ist - analog zu local_sensor_log_task() oben, nur
     eben nicht-blockierend, da hier (anders als beim lokalen I2C-Sensor)
     ein Netzwerk-Request dahinter steckt."""
-    if HUB_ENABLED:
-        await _external_from_hub()
-        return
     if not _EXTERNAL_SOURCE_IDS:
         return  # keine externen Quellen konfiguriert - Task beendet sich sofort
     poll_interval_s = room_sensor_cfg["poll_interval_s"]
@@ -1835,13 +1777,27 @@ web_server.perf = perf
 sensor_hub.cfg_load = config.load_readonly
 sensor_hub.get_own_ip = net_config.sensor_net_ip
 sensor_hub.get_station_count = net_config.ap_station_count
+# CM4Stack SensorHub (zusätzliche Datenquelle, siehe cm4_hub.py) - nach jeder
+# Abfragerunde die Hub-Kacheln des sichtbaren Dashboards neu zeichnen.
+# Diagramme/Gauges lesen den Hub-Verlauf selbst in ihrem eigenen Takt.
+cm4_hub.cfg_load = config.load_readonly
+
+
+def _on_cm4_hub_update():
+    screen = globals().get("dashboard_screen")
+    refresh = getattr(screen, "refresh_hub_widgets", None) if screen is not None else None
+    if refresh is not None:
+        refresh()
+
+
+cm4_hub.on_update = _on_cm4_hub_update
+web_server.cm4_hub = cm4_hub
 api_data.get_noise = lambda: _noise_api
 api_data.get_motion = _motion_for_api
 api_data.get_system = _system_for_api
 api_data.unix_time = _unix_time
-if not HUB_ENABLED:
-    # /api/data liefert dann Extern 1/2 aus den normalen externen Quellen
-    api_data.get_sensors = _api_sensors
+# /api/data liefert Extern 1/2 aus den normalen externen Quellen
+api_data.get_sensors = _api_sensors
 web_server.api_data = api_data
 web_server.sensor_hub = sensor_hub
 web_server.reset_noise_peak = reset_noise_peak
@@ -2125,8 +2081,8 @@ async def main():
     asyncio.create_task(_supervised("load_monitor_task", load_monitor_task))
     # LAN-Modul (W5500/PoE) - beendet sich sofort, wenn in /system nicht aktiviert
     asyncio.create_task(_supervised("lan_task", net_config.lan_task, config.load_readonly))
-    # Sensor-Hub (NanoC6 direkt, ersetzt den Core2) - endet sofort, wenn aus
-    asyncio.create_task(_supervised("sensor_hub", sensor_hub.run))
+    # CM4Stack SensorHub - läuft immer, wartet still, solange er aus ist
+    asyncio.create_task(_supervised("cm4_hub", cm4_hub.run))
     asyncio.create_task(_supervised("status_bar_task", status_bar_task, "unknown"))
     if not DEBUG_DISABLE_WIFI:
         asyncio.create_task(_supervised("wifi_watchdog_task", wifi_watchdog_task))

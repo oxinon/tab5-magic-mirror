@@ -198,3 +198,50 @@ updateStatus();
 pollEvery(updateStatus, 5000);
 loadExtras(true);
 pollEvery(() => loadExtras(false), 10000);
+
+// --- CM4 SensorHub (weitere Datenquelle, siehe cm4_hub.py) -------------
+function loadCm4Hub() {
+  return fetch('/api/cm4-hub-status').then(r => r.json()).then(h => {
+    const el = document.getElementById('cm4-status');
+    if (!el) return;
+    if (!h.enabled) {
+      el.innerHTML = '<span class="pill warn"><i>!</i>aus</span>';
+      return;
+    }
+    let html = h.ok
+      ? '<span class="pill ok"><i>✓</i>verbunden</span> <span class="hint">' + escHtml(h.device || '') +
+        (h.age_s != null ? ' &middot; vor ' + h.age_s.toFixed(0) + ' s' : '') + '</span>'
+      : '<span class="pill warn"><i>!</i>keine Daten</span> <span class="hint">' + escHtml(h.msg || '') + '</span>';
+    (h.sensors || []).forEach((s, i) => {
+      html += sourceBlockHtml('Slot ' + s.slot + ': ' + (s.name || '') + (s.model ? ' (' + s.model + ')' : ''),
+        s, SOURCE_DOT.ext[i % SOURCE_DOT.ext.length]);
+    });
+    const d = h.diff;
+    if (d) {
+      html += d.ok
+        ? kv('Differenzdruck ' + escHtml((d.a || '') + ' - ' + (d.b || '')),
+             '<b>' + (d.dp_pa >= 0 ? '+' : '') + fmt(d.dp_pa, 1) + ' Pa</b>')
+        : kv('Differenzdruck', escHtml(d.msg || 'keine Daten'));
+    }
+    el.innerHTML = html;
+  }).catch(() => {});
+}
+
+function saveCm4Hub() {
+  const poll = parseInt(document.getElementById('cm4-poll').value, 10);
+  fetch('/cm4-hub/save', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      enabled: document.getElementById('cm4-enabled').checked,
+      base_url: document.getElementById('cm4-base-url').value.trim(),
+      poll_interval_s: isNaN(poll) ? 10 : poll,
+    }),
+  }).then(r => r.json()).then(r => {
+    setStatus('cm4-save-status', r.ok ? 'Gespeichert um ' + new Date().toLocaleTimeString() +
+      ' - wirkt ohne Neustart (erste Werte nach einigen Sekunden).' : 'Fehler beim Speichern.', !r.ok);
+    setTimeout(loadCm4Hub, 4000);
+  }).catch(() => setStatus('cm4-save-status', 'Gerät nicht erreichbar.', true));
+}
+
+loadCm4Hub();
+pollEvery(loadCm4Hub, 5000);

@@ -79,18 +79,30 @@ function refreshMirror() {
     fetch('/api/external-sensors-status').then(r => r.json()).catch(() => []),
     fetch('/api/climate-ext-status').then(r => r.json()).catch(() => ({ok: false})),
     fetch('/api/widget-snapshot').then(r => r.json()).catch(() => ({})),
-  ]).then(([status, haStates, extList, climateExt, snapshot]) => {
+    fetch('/api/cm4-hub-status').then(r => r.json()).catch(() => ({})),
+  ]).then(([status, haStates, extList, climateExt, snapshot, hub]) => {
     const air = status.air || {};
     const primaryAir = (air.local && air.local.ok) ? air.local : air.remote;
     tiles.forEach(tile => {
       const type = tile.dataset.type;
       const valueEl = tile.querySelector('.mirror-value');
       if (!valueEl) return;
-      if (type === 'climate') {
-        applyClimate(valueEl, primaryAir);
-      } else if (type === 'air_quality') {
-        valueEl.textContent = (primaryAir && primaryAir.ok && primaryAir.iaq_score != null) ?
-          ('IAQ-Score ' + primaryAir.iaq_score.toFixed(0)) : 'nicht verfügbar';
+      if (type === 'climate' || type === 'air_quality') {
+        // Quelle der zusammengefassten Kacheln: internal / ext1-5 / hub1-9 / url
+        const sensor = tile.dataset.sensor || 'internal';
+        let reading = primaryAir;
+        if (sensor === 'url') reading = climateExt;
+        else if (sensor.indexOf('ext') === 0) reading = extList[parseInt(sensor.slice(3), 10) - 1];
+        else if (sensor.indexOf('hub') === 0) {
+          const slot = parseInt(sensor.slice(3), 10);
+          reading = (hub.enabled && hub.ok) ? (hub.sensors || []).find(s => s.slot === slot) : null;
+        }
+        if (type === 'climate') {
+          applyClimate(valueEl, reading);
+        } else {
+          valueEl.textContent = (reading && reading.ok && reading.iaq_score != null) ?
+            ('IAQ-Score ' + reading.iaq_score.toFixed(0)) : 'nicht verfügbar';
+        }
       } else if (type === 'acoustic') {
         valueEl.textContent = (status.mic && status.mic.ok && status.mic.db != null) ?
           (status.mic.db.toFixed(0) + ' dB') : 'nicht verfügbar';
