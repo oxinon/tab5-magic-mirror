@@ -245,6 +245,7 @@ function saveCm4Hub() {
       alarms: {
         beep: document.getElementById('cm4-al-beep').checked,
         offline: document.getElementById('cm4-al-offline').checked,
+        offline_beep: document.getElementById('cm4-al-offline-beep').checked,
         noise: document.getElementById('cm4-al-noise').checked,
         motion: document.getElementById('cm4-al-motion').checked,
         superheat_min_k: numVal('cm4-al-sh-min'),

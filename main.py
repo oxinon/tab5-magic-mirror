@@ -1902,7 +1902,9 @@ def _on_cm4_hub_alarm(new_alarms, settings):
     """Neuer SensorHub-Alarm (steigende Flanke bzw. Erinnerung): Ton über
     denselben Weg wie der Erschütterungs-Alarm (_play_alarm)."""
     print("SensorHub-Alarm:", ", ".join(a["text"] for a in new_alarms))
-    if settings.get("beep", True) and not _alarm_playing:
+    # Alarme mit "beep": False (z.B. Hub offline, Standard) nur als Warnsymbol
+    loud = [a for a in new_alarms if a.get("beep", True)]
+    if loud and settings.get("beep", True) and not _alarm_playing:
         asyncio.create_task(_play_alarm({"alarm_beep": True}))
 
 

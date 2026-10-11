@@ -153,7 +153,8 @@ CHART_SENSOR_LABELS = {"internal": "Intern", "ext1": "Extern 1", "ext2": "Extern
 HUB_SOURCE_PREFIX = "hub"
 # Gleiche Werte wie cm4_hub.ALARM_DEFAULTS (dupliziert: web_server.py importiert
 # keine Geräte-Module direkt, cm4_hub kann beim Seitenaufbau fehlen)
-CM4_ALARM_DEFAULTS = {"beep": True, "repeat_min": 0.0, "offline": True, "noise": True, "motion": True,
+CM4_ALARM_DEFAULTS = {"beep": True, "repeat_min": 0.0, "offline": True, "offline_beep": False,
+                      "noise": True, "motion": True,
                       "superheat_min_k": 3.0, "superheat_max_k": 0.0, "hp_max_bar": 0.0, "lp_min_bar": 0.0}
 
 
@@ -574,7 +575,8 @@ def _build_sensors_body(cfg):
     body = body.replace("__CM4_POLL__", str(hc.get("poll_interval_s", 10)))
     al = dict(CM4_ALARM_DEFAULTS)
     al.update(hc.get("alarms") or {})
-    for key, ph in (("beep", "BEEP"), ("offline", "OFFLINE"), ("noise", "NOISE"), ("motion", "MOTION")):
+    for key, ph in (("beep", "BEEP"), ("offline_beep", "OFFLINE_BEEP"), ("offline", "OFFLINE"),
+                    ("noise", "NOISE"), ("motion", "MOTION")):
         body = body.replace("__CM4_AL_%s__" % ph, "checked" if al.get(key) else "")
     for key, ph in (("superheat_min_k", "SH_MIN"), ("superheat_max_k", "SH_MAX"), ("hp_max_bar", "HP_MAX"),
                     ("lp_min_bar", "LP_MIN"), ("repeat_min", "REPEAT")):
@@ -659,10 +661,12 @@ SENSORS_BODY = """
 
   <h3 class="sub-head">Alarme</h3>
   <div class="hint">Ein aktiver Alarm zeigt in der Statusleiste des Tab5 ein Warnsymbol (rot = kritisch,
-  amber = Warnung) und piept beim Auftreten. Grenzwert 0 = diese Prüfung aus.</div>
+  amber = Warnung) und piept beim Auftreten - "Hub offline" nur, wenn "Ton auch bei Hub offline" angehakt
+  ist. Grenzwert 0 = diese Prüfung aus.</div>
   <div class="check-row">
     <label class="layout-checkbox"><input type="checkbox" id="cm4-al-beep" __CM4_AL_BEEP__>Ton</label>
     <label class="layout-checkbox"><input type="checkbox" id="cm4-al-offline" __CM4_AL_OFFLINE__>Hub offline</label>
+    <label class="layout-checkbox"><input type="checkbox" id="cm4-al-offline-beep" __CM4_AL_OFFLINE_BEEP__>Ton auch bei "Hub offline"</label>
     <label class="layout-checkbox"><input type="checkbox" id="cm4-al-noise" __CM4_AL_NOISE__>Lärm über Alarmschwelle des Hubs</label>
     <label class="layout-checkbox"><input type="checkbox" id="cm4-al-motion" __CM4_AL_MOTION__>Erschütterung</label>
   </div>
@@ -759,7 +763,7 @@ SENSORS_BODY = """
 <script>
 window.PAGE_DATA = {externalSources: __EXTERNAL_SOURCES_JSON__};
 </script>
-<script src="/static/sensors.js?v=12"></script>
+<script src="/static/sensors.js?v=13"></script>
 """
 
 

@@ -53,6 +53,7 @@ class PagesTest(unittest.TestCase):
         html = web_server._sensors_page_html(self.cfg)
         self._no_placeholders(html)
         self.assertIn('id="cm4-al-sh-min" value="3"', html)
+        self.assertIn('id="cm4-al-offline-beep" >', html, "Ton bei Hub offline standardmäßig aus")
         self.assertNotIn('id="mode-select"', html, "Sensor-Modus (Fernquelle) ist entfernt")
 
     def test_system_page_without_uiflow(self):

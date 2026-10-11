@@ -112,6 +112,19 @@ class AlarmTest(unittest.TestCase):
         cm4_hub.STATE["last_ok_ms"] -= 10 ** 7
         cm4_hub.update_alarms()
         self.assertEqual([a["key"] for a in cm4_hub.STATE["alarms"]], ["offline"])
+        self.assertFalse(cm4_hub.STATE["alarms"][0]["beep"], "Hub offline piept standardmäßig nicht")
+
+    def test_offline_alarm_with_beep(self):
+        self.cfg["cm4_hub"]["alarms"]["offline_beep"] = True
+        cm4_hub.apply(cm4_hub.parse_data(sample()))
+        cm4_hub.STATE["last_ok_ms"] -= 10 ** 7
+        cm4_hub.update_alarms()
+        self.assertTrue(cm4_hub.STATE["alarms"][0]["beep"])
+
+    def test_other_alarms_still_beep(self):
+        cm4_hub.apply(cm4_hub.parse_data(sample_with_plant()))
+        cm4_hub.update_alarms()
+        self.assertTrue(all(a.get("beep", True) for a in cm4_hub.STATE["alarms"]))
 
 
 if __name__ == "__main__":

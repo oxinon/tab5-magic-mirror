@@ -553,7 +553,8 @@ async def poll_once(hc):
 ALARM_DEFAULTS = {
     "beep": True,               # Ton bei neuem Alarm
     "repeat_min": 0,            # solange aktiv alle n Minuten erneut piepen (0 = nur einmal)
-    "offline": True,            # Hub antwortet nicht mehr
+    "offline": True,            # Hub antwortet nicht mehr (Warnsymbol)
+    "offline_beep": False,      # ... und dabei auch piepen (Standard: still)
     "noise": True,              # Lärm >= Alarmschwelle des Hubs
     "motion": True,             # Erschütterungs-Alarm des Hubs
     "superheat_min_k": 3.0,     # Überhitzung darunter -> Alarm (0 = aus)
@@ -585,7 +586,8 @@ def check_alarms(settings=None):
         return out
     if STATE["last_ok_ms"] is not None and _stale():
         if a.get("offline"):
-            out.append({"key": "offline", "text": "SensorHub offline", "level": "crit"})
+            out.append({"key": "offline", "text": "SensorHub offline", "level": "crit",
+                        "beep": bool(a.get("offline_beep"))})
         return out   # ohne frische Daten keine weiteren Prüfungen
     n = STATE.get("noise") or {}
     if a.get("noise") and n.get("ok") and n.get("db") is not None and n.get("alert_db") is not None \
