@@ -8,9 +8,11 @@ import subprocess
 import unittest
 
 import _helpers
+_helpers.require_mode("hmi")
 from _helpers import sample_with_plant, reset_hub
 import config
 import cm4_hub
+import edition
 import web_server
 import web_pages
 
@@ -43,7 +45,13 @@ class PagesTest(unittest.TestCase):
         html = web_server._dashboard_page_html(self.cfg, self.prof["id"])
         self._no_placeholders(html)
         for wtype, _label, _group, _fields in web_pages.ADD_MENU:
-            self.assertIn('id="tpl-%s"' % wtype, html)
+            # nur die Kacheln der aktiven Betriebsart stehen zur Wahl
+            if wtype in edition.WIDGET_TYPES:
+                self.assertIn('id="tpl-%s"' % wtype, html)
+            else:
+                self.assertNotIn('id="tpl-%s"' % wtype, html)
+        for gone in ("ha_entity", "news", "wled_light", "f-diff-source", 'value="ext1"', 'value="url"'):
+            self.assertNotIn(gone, html)
         self.assertIn('value="hubplant" selected', html)
         self.assertIn('data-group="plant"', html)
         self.assertIn('id="disp-rotate"', html)
@@ -55,12 +63,36 @@ class PagesTest(unittest.TestCase):
         self.assertIn('id="cm4-al-sh-min" value="3"', html)
         self.assertIn('id="cm4-al-offline-beep" >', html, "Ton bei Hub offline standardmäßig aus")
         self.assertNotIn('id="mode-select"', html, "Sensor-Modus (Fernquelle) ist entfernt")
+        self.assertNotIn('id="ext1-name"', html, "Extern 1/2 gibt es nur in tab5-online")
+        self.assertNotIn('id="dp-zero"', html)
+
+    def test_portrait_editor(self):
+        html = web_pages._dashboard_page_html(self.cfg, self.prof["id"], "portrait")
+        self._no_placeholders(html)
+        self.assertIn('id="portrait-rows"', html)
+        self.assertIn('layout: "portrait"', html)
+        self.assertIn("layout-preview portrait", html)
+        self.assertIn("Noch kein eigenes Hochkant-Layout", html)
+
+    def test_running_orientation_drives_start_page(self):
+        web_server.get_orientation = lambda: "portrait"
+        try:
+            self.cfg["screens"]["active_dashboard_id"] = self.prof["id"]
+            html = web_server._start_page_html(self.cfg)
+            self.assertIn("grid-template-columns:repeat(2, 1fr)", html)
+            editor = web_pages._dashboard_page_html(self.cfg, self.prof["id"])
+            self.assertIn("Hochformat (läuft gerade)", editor)
+        finally:
+            web_server.get_orientation = None
 
     def test_system_page_without_uiflow(self):
         self.cfg.setdefault("web_ui", {})
         html = web_server._system_page_html(self.cfg)
         self._no_placeholders(html)
         self.assertNotIn("UIFlow2 starten", html)
+        self.assertNotIn("WLED", html)
+        self.assertNotIn('href="/notes"', html)
+        self.assertIn("Tab5 HMI", html)
 
     def test_start_page(self):
         self.cfg["screens"]["active_dashboard_id"] = self.prof["id"]

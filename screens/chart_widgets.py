@@ -2,11 +2,11 @@
 Diagramm- und Gauge-Kacheln des Dashboards (aus screens/widget_catalog.py
 ausgelagert - Aufräumen, die Datei war über 3000 Zeilen lang):
 Balken-/Liniendiagramm, Differenzdruck-Verlauf und Gauge. Alle lesen nur
-RAM-Verläufe (eigener Tab5-Sensor, Extern 1-5, CM4-SensorHub-Slots und
+RAM-Verläufe (eigener Tab5-Sensor, CM4-SensorHub-Slots und
 -Anlagenwerte), kein eigener Netzwerk-Abruf.
 
 ChartWidgetsMixin wird von WidgetCatalogScreen geerbt; die Methoden nutzen
-dessen self._parts, self.history, self.external_histories ...
+dessen self._parts, self.history ...
 """
 
 import time
@@ -18,7 +18,6 @@ except ImportError:
     _HAS_LVGL = False
 
 import ntp_clock
-import config
 import cm4_hub
 from ascii_text import to_ascii
 from theme import COLORS
@@ -80,17 +79,12 @@ BAR_CHART_POINTS_BY_SPAN = {1: 6, 2: 12}
 # bisherigen Aussehen erstmal nichts ändert.
 CHART_LINE_COLOR = COLORS["accent"]
 
-# Differenzdruck-Widget (Nutzerwunsch: Luftdruck Extern 1 vs. Extern 2
-# gegenüberstellen) - eigene Anzeige-Skalierung (0.1 hPa statt der 1 hPa
+# Differenzdruck-Widget (Differenzdruck des CM4-SensorHubs) - eigene
+# Anzeige-Skalierung (0.1 hPa statt der 1 hPa
 # von CHART_METRICS["pressure_hpa"]["scale"]), da eine Differenz meist
 # deutlich kleiner ausfällt als der Absolutwert und sonst auf dem
 # Diagramm kaum sichtbar wäre.
 _PRESSURE_DIFF_SCALE = 10   # 0.1 Pa Auflösung (Werte jetzt in Pa, siehe _repaint_pressure_diff)
-
-# Verlauf des Differenzdruck-ROHWERTS in Pa (main.py::diff_history) -
-# Nullpunkt und Umkehrung aus /sensors -> Differenzdruck werden erst beim
-# Zeichnen angewendet.
-diff_history = None
 
 
 # ---------------------------------------------------------------------------
@@ -119,8 +113,8 @@ GAUGE_BLUE = {"dark": "#5a9be0", "light": "#2f6fb5"}
 
 def _gauge_color(name, default="red"):
     if name == "blue":
-        dark = COLORS.get("bg", "#000000").lower() in ("#000000", "#000")
-        return GAUGE_BLUE["dark" if dark else "light"]
+        import theme
+        return GAUGE_BLUE["dark" if theme.is_dark() else "light"]
     return COLORS[GAUGE_COLOR_KEYS.get(name, GAUGE_COLOR_KEYS[default])]
 
 
@@ -231,11 +225,10 @@ class ChartWidgetsMixin:
             source_label = STRINGS.get("mm.chart.source." + source, source)
         return "%s - %s" % (metric_label, source_label)
 
-    # ---- Differenzdruck-Widget (Nutzerwunsch: Luftdruck Extern 1 vs.
-    # Extern 2 gegenüberstellen) - fester Aufbau (immer Liniendiagramm,
-    # immer beide externen Quellen, feste Messgröße pressure_hpa), daher
-    # kein Sensor-/Messgrößen-Auswahlfeld im Web-UI nötig (siehe
-    # web_server.py) und ein eigener, fester Titel statt
+    # ---- Differenzdruck-Widget (Verlauf des Differenzdrucks, den der
+    # CM4-SensorHub berechnet) - fester Aufbau (immer Liniendiagramm),
+    # daher kein Sensor-/Messgrößen-Auswahlfeld im Web-UI nötig und ein
+    # eigener, fester Titel statt
     # _chart_default_title(). Nutzt denselben Builder wie bar_chart/
     # line_chart (_build_chart_widget mit kind="pressure_diff") - der
     # baut mangels "bar_chart"-Kind automatisch ein Liniendiagramm und
@@ -245,15 +238,12 @@ class ChartWidgetsMixin:
         self._build_chart_widget(card, cfg, "pressure_diff")
 
     def _pressure_diff_default_title(self, cfg=None):
-        if cfg is not None and cfg.get("source") == "hub":
-            # Differenzdruck des CM4-SensorHubs (dort eingestellte Sensoren
-            # a/b, Nullabgleich und Umkehrung sind schon eingerechnet)
-            d = cm4_hub.STATE.get("diff") or {}
-            if d.get("a") and d.get("b"):
-                return "dP %s - %s" % (d["a"], d["b"])
-            return STRINGS.get("mm.chart.pressure_diff.hub_title", "Differenzdruck SensorHub")
-        return STRINGS.get("mm.chart.pressure_diff.default_title",
-                            "Differenzdruck (Extern 1 - Extern 2)")
+        # Differenzdruck des CM4-SensorHubs (dort eingestellte Sensoren
+        # a/b, Nullabgleich und Umkehrung sind schon eingerechnet)
+        d = cm4_hub.STATE.get("diff") or {}
+        if d.get("a") and d.get("b"):
+            return "dP %s - %s" % (d["a"], d["b"])
+        return STRINGS.get("mm.chart.pressure_diff.hub_title", "Differenzdruck SensorHub")
 
     def _build_chart_widget(self, card, cfg, kind):
         if kind == "pressure_diff":
@@ -437,8 +427,8 @@ class ChartWidgetsMixin:
     def _gauge_latest(self, cfg):
         """Juengster Messwert der gewaehlten Quelle oder None (nicht
         eingerichtet, noch keine Messung oder aelter als GAUGE_MAX_AGE_S)."""
-        source = cfg.get("sensor", "ext1")
-        metric = cfg.get("metric", "pressure_bar")
+        source = cfg.get("sensor", "hubplant")
+        metric = cfg.get("metric", "hp_bar")
         hub_slot = cm4_hub.parse_source(source)
         if source == cm4_hub.PLANT_SOURCE:
             # Anlagenwerte des Hubs (Lärm, Kälte, Energie, Bewegung)
@@ -449,16 +439,7 @@ class ChartWidgetsMixin:
         elif source == "internal":
             hist = self.history
         else:
-            try:
-                idx = int(source[3:]) - 1
-            except (ValueError, TypeError):
-                idx = 0
-            if idx >= len(self.external_histories):
-                return None
-            src_cfg = self.external_sources_cfg[idx] if idx < len(self.external_sources_cfg) else {}
-            if not (src_cfg.get("base_url") and src_cfg.get("enabled")):
-                return None
-            hist = self.external_histories[idx]
+            return None   # unbekannte Quelle (z.B. Extern 1-5 aus dem früheren Gesamtprojekt)
         latest = hist.latest() if hist is not None else None
         if not latest or time.time() - latest[0] > GAUGE_MAX_AGE_S:
             return None
@@ -534,24 +515,14 @@ class ChartWidgetsMixin:
                     # Nutzerwunsch/Bugfix: vorher wurde hier KOMPLETT auf den
                     # groben 5-Minuten-Verlauf umgeschaltet - der interne
                     # BME688 bewegte sich im Diagramm dann nur alle paar
-                    # Minuten, während Extern 1/2 alle 20s neue Punkte
-                    # zeigten. Jetzt: grober Verlauf NUR für den älteren Teil,
+                    # Minuten. Jetzt: grober Verlauf NUR für den älteren Teil,
                     # den der feine Puffer nicht abdeckt, der neuere Teil
                     # kommt weiterhin aus den 20s-Messpunkten.
                     fine_start = buf[0][0] if buf else None
                     buf = [r for r in self.history_long._buf
                            if fine_start is None or r[0] < fine_start] + list(buf)
         else:
-            try:
-                idx = int(source[3:]) - 1   # "ext1".."ext5"
-            except (ValueError, TypeError):
-                idx = 0
-            if idx >= len(self.external_histories):
-                return []
-            src_cfg = self.external_sources_cfg[idx] if idx < len(self.external_sources_cfg) else {}
-            if not (src_cfg.get("base_url") and src_cfg.get("enabled")):
-                return []  # Quelle nicht konfiguriert/aktiviert - siehe main.py::external_sensor_log_task()
-            buf = self.external_histories[idx]._buf
+            return []   # unbekannte Quelle
         if not buf:
             return []
         cutoff = time.time() - seconds
@@ -659,12 +630,8 @@ class ChartWidgetsMixin:
             print("_repaint_chart: Fehler bei Widget %r:" % widget_id, e)
 
     def _repaint_pressure_diff(self, widget_id):
-        """Differenzdruck Extern 1 - Extern 2 MIT Nullabgleich (und ggf.
-        Umkehrung) aus /sensors -> Differenzdruck - derselbe Wert wie dort und
-        in /api/data ("dp_pa"), in Pa. Grundlage ist der aufgezeichnete
-        Rohwert (main.py::diff_history); Nullpunkt/Umkehrung werden hier beim
-        Zeichnen angewendet, ein neuer Nullabgleich gilt also sofort für den
-        ganzen angezeigten Zeitraum."""
+        """Differenzdruck des CM4-SensorHubs in Pa (Nullabgleich und
+        Umkehrung am Hub eingestellt), Verlauf aus cm4_hub.diff_history."""
         parts = self._parts.get(widget_id)
         if parts is None or parts.get("chart") is None:
             return
@@ -673,31 +640,9 @@ class ChartWidgetsMixin:
         cfg = parts["cfg"]
         seconds = min(cfg.get("range_s") or CHART_RANGES_S["1h"], CHART_RANGES_S["6h"])
         cutoff = time.time() - seconds
-        if cfg.get("source") == "hub":
-            # CM4-SensorHub: dp_pa kommt fertig vom Hub (Nullabgleich und
-            # Umkehrung dort eingestellt), siehe cm4_hub.diff_history.
-            rows = [r for r in cm4_hub.diff_history._buf if r[0] >= cutoff]
-            if not rows:
-                return
-        else:
-            if diff_history is None:
-                return
-            raw_rows = [r for r in diff_history._buf if r[0] >= cutoff]
-            if not raw_rows:
-                # Noch kein Messwertpaar im Zeitfenster (Quellen aus/offline oder
-                # gerade erst gestartet) - Diagramm bleibt leer/auf dem letzten Stand.
-                return
-
-            dc = (config.load_readonly().get("sensor_hub", {}) or {}).get("diff", {}) or {}
-            try:
-                zero = float(dc.get("zero_offset_pa") or 0.0)
-            except (TypeError, ValueError):
-                zero = 0.0
-            sign = -1.0 if dc.get("invert") else 1.0
-            rows = []
-            for ts, vals in raw_rows:
-                raw = vals.get("raw_pa")
-                rows.append((ts, {"dp_pa": (sign * raw - zero) if raw is not None else None}))
+        rows = [r for r in cm4_hub.diff_history._buf if r[0] >= cutoff]
+        if not rows:
+            return
 
         x_label = parts.get("x_label")
         if x_label is not None:

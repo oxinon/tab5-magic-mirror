@@ -1,5 +1,5 @@
 #!/bin/sh
-# tab5-dash - EIN Skript fuer alles, was aufs Geraet muss:
+# tab5-dash (Betriebsarten online + hmi, siehe edition.py) - EIN Skript fuer alles, was aufs Geraet muss:
 #   1. Module vorkompilieren (.py -> .mpy, wie build_mpy.sh build)
 #   2. .mpy-Dateien + Start-Stub hochladen (alte gleichnamige .py loeschen,
 #      sonst gewinnt die .py vor der .mpy)
@@ -39,10 +39,15 @@ DEVROOT="/flash"
 
 # Dateien, die frueher aufs Geraet kamen und inzwischen entfernt/verschoben
 # sind. Fehlende Dateien werden still uebersprungen.
+# (tab5-online und tab5-hmi sind wieder EIN Projekt: beide Teile bleiben auf
+# dem Geraet, geladen wird nur der Teil der Betriebsart - nichts davon loeschen.)
 OBSOLETE="
 screens/magic_mirror.py screens/magic_mirror.mpy
 screens/settings.py screens/settings.mpy
 mic_test_tab5.py
+widgets/quake_indicator.py widgets/quake_indicator.mpy widgets/level_meter.py widgets/level_meter.mpy
+widgets/sparkline.py widgets/sparkline.mpy
+static/layout.js static/theme-blue.css static/theme-red.css static/favicon.png static/logo-dark.png static/logo-light.png
 "
 
 run() { if [ -n "$DRY" ]; then echo "  [dry-run] $*"; else "$@"; fi; }

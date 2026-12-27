@@ -5,7 +5,7 @@ Vorgeschichte). Optisch/technisch eine Erweiterung von WidgetCatalogScreen
 (gleiche Karten-Optik, gleicher Kachel-Mechanismus) um die Widget-Typen
 aus den beiden anderen früheren Screens:
 
-  - climate, air_quality, acoustic, equalizer, acceleration
+  - climate, air_quality, acoustic, equalizer, noise_level
     (früher screens/environment.py - lokale Tab5-Sensoren: BME688/
     Mikrofon/BMI270. BME688 selbst ist noch nicht an echte I2C-Pins
     angeschlossen (Abschnitt 2/8.3) - die Anzeige ist
@@ -14,6 +14,9 @@ aus den beiden anderen früheren Screens:
   - ha_entity, ha_switch
     (früher screens/room_dashboard.py - Home-Assistant-Sensoren und die
     beiden Schalter Licht/Steckdose)
+  - climate, air_quality, acoustic, equalizer, noise_level, acceleration
+    (lokale Tab5-Sensoren: BME688/Mikrofon/BMI270)
+  - SensorHub-Kacheln (cm4_hub.py) und Atom-Relais-Paare (relay_pair)
 
 Da nicht alle ~25 Widgets gleichzeitig in ein 4x3-Raster (12 Zellen)
 passen, sind standardmäßig nur 12 aktiv - genau das gleiche Prinzip wie
@@ -31,6 +34,7 @@ die periodische API-Fetch-Logik in refresh() unverändert weiterzunutzen -
 hier kommen nur die zusätzlichen Widget-Typen und ihr jeweiliger
 Aktualisierungsweg (lokale Sensoren bzw. Home-Assistant-Polling statt
 Magic-Mirror-Server-API) dazu.
+Aktualisierungsweg (lokale Sensoren, SensorHub bzw. Atom-Polling) dazu.
 """
 
 try:
@@ -57,6 +61,19 @@ from widgets.equalizer import Equalizer
 from widgets.acceleration_widget import AccelerationWidget
 from sensors.microphone import LocalMicSource
 from screens.widget_catalog import WidgetCatalogScreen
+import edition
+
+# Kacheln der Betriebsart (edition.py) als Mixin - nur der Teil der aktiven
+# Betriebsart wird geladen (weniger RAM als beide zusammen).
+if edition.IS_HMI:
+    from screens.chart_widgets import ChartWidgetsMixin
+    from screens.lgph_widget import LgphMixin
+    from screens.hx_widget import HxMixin
+
+    class _ModeMixin(LgphMixin, HxMixin, ChartWidgetsMixin):
+        pass
+else:
+    from screens.online_widgets import OnlineWidgetsMixin as _ModeMixin
 
 CARD_TITLE_KEYS = {
     "climate": "card.climate",
@@ -91,12 +108,13 @@ def _style_switch(switch):
     switch.set_style_bg_color(_hex(COLORS["up"]), lv.PART.INDICATOR | lv.STATE.CHECKED)
 
 
-class DashboardScreen(WidgetCatalogScreen):
-    def __init__(self, screen_config, api_client, air_sensor_manager, accel_source,
-                 mic_source, history, ha_client, atom_clients=None, sd_logger=None,
+class DashboardScreen(_ModeMixin, WidgetCatalogScreen):
+    def __init__(self, screen_config, air_sensor_manager, accel_source,
+                 mic_source, history, atom_clients=None, sd_logger=None,
                  parent=None, on_menu_pressed=None, history_long=None,
+                 dashboard_tabs=None, active_tab_id=None,
+                 api_client=None, ha_client=None, wled_devices=None,
                  external_histories=None, external_sources_cfg=None,
-                 wled_devices=None, dashboard_tabs=None, active_tab_id=None,
                  on_tab_selected=None):
         self.mic = mic_source
         self.history = history
@@ -111,6 +129,7 @@ class DashboardScreen(WidgetCatalogScreen):
         self.external_histories = external_histories or []
         self.external_sources_cfg = external_sources_cfg or []
         self.sd_logger = sd_logger
+        # Betriebsart "online": Home Assistant (ha_entity/ha_switch), sonst None
         self.ha_client = ha_client
         # Clients für die gepairten M5Stack-Atom-2-Relais-Boards (Phase C -
         # inzwischen ZWEI unabhängige physische Boards,
@@ -119,7 +138,7 @@ class DashboardScreen(WidgetCatalogScreen):
         # relay_pair-Widgets (siehe _build_relay_pair()). Leere Liste,
         # falls (noch) kein Atom-Board konfiguriert ist.
         self.atom_clients = atom_clients or []
-        # Hintergrund-Abfragen (Home Assistant/Atom), siehe poll_network_state():
+        # Hintergrund-Abfragen (Atom), siehe poll_network_state():
         self._bg_seen = {}        # bg-Key -> zuletzt angewendete laufende Nummer
         self._ha_desired = {}     # entity_id -> gewuenschter Zustand (letzter Tipp gewinnt)
         self._atom_prev = {}      # board_index -> (relay_id, Zustand VOR dem Antippen, Ergebnis-Nr. davor)
@@ -127,11 +146,11 @@ class DashboardScreen(WidgetCatalogScreen):
         # WidgetCatalogScreen.__init__ setzt self.api/self.air/self.accel,
         # baut StatusBar + Grid und ruft _build_widget() für jeden Eintrag
         # auf - das deckt bereits ALLE Widget-Typen ab, die diese Klasse
-        # zusätzlich definiert (_build_climate, _build_ha_switch, ...),
+        # zusätzlich definiert (_build_climate, _build_relay_pair, ...),
         # da _build_widget() generisch per getattr() dispatcht.
-        super().__init__(screen_config, api_client, air_sensor_manager,
+        super().__init__(screen_config, air_sensor_manager,
                           accel_source, parent, on_menu_pressed,
-                          wled_devices=wled_devices,
+                          wled_devices=wled_devices, api_client=api_client,
                           dashboard_tabs=dashboard_tabs,
                           active_tab_id=active_tab_id,
                           on_tab_selected=on_tab_selected)
@@ -140,35 +159,36 @@ class DashboardScreen(WidgetCatalogScreen):
     # "climate" und "air_quality" gibt es nur noch EINMAL als Typ, die
     # Quelle steht im Feld "sensor" (dieselben Werte wie bei den Diagrammen):
     #   "internal"     - eigener BME688 des Tab5 (Standard)
-    #   "ext1".."ext5" - externe Quellen von /sensors (RAM-Verlauf)
-    #   "hub1".."hub9" - Sensor-Slot des CM4-SensorHubs (cm4_hub.py)
+    #   "ext1", "ext2" - externe Quellen von /sensors (RAM-Verlauf)
     #   "url"          - nur Klima: anderes Gerät mit eigener Adresse
     #                    (früher Typ "climate_ext", Feld "base_url")
-    # Alte Typen (climate_ext, air_quality_ext1-5, hub_climate,
-    # hub_air_quality) stellt config.py::_migrate_sensor_tiles() beim Laden um.
+    # Alte Typen (climate_ext, air_quality_ext1-5) stellt
+    #   "hub1".."hub9" - Sensor-Slot des CM4-SensorHubs (cm4_hub.py)
+    # Alte Typen (hub_climate, hub_air_quality) stellt
+    # config.py::_migrate_sensor_tiles() beim Laden um.
     def _build_climate(self, card, cfg):
         sensor = cfg.get("sensor") or "internal"
-        if sensor.startswith("hub"):
-            return self._build_hub_climate(card, cfg)
         if sensor == "url":
             return self._build_climate_ext(card, cfg)
         if sensor.startswith("ext"):
             return self._build_climate_ext_hist(card, cfg, _ext_index(sensor))
+        if sensor.startswith("hub"):
+            return self._build_hub_climate(card, cfg)
         return self._build_climate_local(card, cfg)
 
     def _build_air_quality(self, card, cfg):
         sensor = cfg.get("sensor") or "internal"
-        if sensor.startswith("hub"):
-            return self._build_hub_air_quality(card, cfg)
         if sensor.startswith("ext"):
             return self._build_air_quality_ext(card, cfg, _ext_index(sensor))
+        if sensor.startswith("hub"):
+            return self._build_hub_air_quality(card, cfg)
         return self._build_air_quality_local(card, cfg)
 
     def _ext_source_name(self, idx):
         src = self.external_sources_cfg[idx] if idx < len(self.external_sources_cfg) else {}
         return src.get("name") or ("Extern %d" % (idx + 1))
 
-    # Klima aus einer externen Quelle (Extern 1-5) - liest nur den jüngsten
+    # Klima aus einer externen Quelle (Extern 1/2) - liest nur den jüngsten
     # Eintrag aus external_histories (wie die Luftqualitäts-Ampel Extern),
     # kein eigener Abruf; aktualisiert in _refresh_local_sensors().
     def _build_climate_ext_hist(self, card, cfg, idx):
@@ -215,6 +235,7 @@ class DashboardScreen(WidgetCatalogScreen):
             # Kachel und sollte entsprechend als "Hero-Zahl" wirken.
             "value": card.add_label("--", font=lv.font_montserrat_48, color=COLORS["fg"]),
         }
+
 
     # ---- Luftqualität (externe BME688-Sensoren "Extern 1"/"Extern 2",
     # siehe main.py::external_sensor_log_task()) - Nutzerwunsch: dieselbe
@@ -288,6 +309,14 @@ class DashboardScreen(WidgetCatalogScreen):
                     self._paint_hub_widget(parts)
                 elif kind in HUB_TILE_KINDS:
                     self._paint_hub_tile(parts)
+                elif kind == "hub_lgph":
+                    self._paint_lgph(parts)
+                elif kind == "hub_lgph_values":
+                    self._paint_lgph_values(parts)
+                elif kind == "hub_hx":
+                    self._paint_hub_hx(parts)
+                elif kind == "hub_hx_values":
+                    self._paint_hub_hx_values(parts)
             except Exception as e:
                 print("Hub-Kachel-Update fehlgeschlagen (%s):" % kind, e)
 
@@ -602,88 +631,6 @@ class DashboardScreen(WidgetCatalogScreen):
             "value_label": value_label, "entity_label": entity_label,
         }
 
-    # ---- Schalter (Home Assistant, aktuell deaktiviert, siehe config.py
-    # "home_assistant.enabled") - Atom-Relais-Boards laufen NICHT mehr
-    # über diesen Widget-Typ, siehe _build_relay_pair() unten (Phase C:
-    # der Nutzer hat inzwischen zwei physische Atom-Boards). ----
-    def _build_ha_switch(self, card, cfg):
-        backend = cfg.get("backend", "ha")
-        if backend != "ha":
-            # Sollte nach der Migration in config.py (siehe
-            # _migrate_atom_switches_to_relay_pairs()) nicht mehr
-            # vorkommen - Sicherheitsnetz für eine unerwartet doch noch
-            # nicht migrierte config.json, damit das hier NICHT mit einem
-            # KeyError auf "entity_id" abstürzt (Atom-Widgets haben keine
-            # entity_id).
-            card.add_title("? (unbekanntes Backend)", font=lv.font_montserrat_24, color=COLORS["red"])
-            print("_build_ha_switch(): unerwartetes Backend %r bei Widget %r übersprungen "
-                  "(Atom-Relais laufen jetzt über relay_pair, Phase C)."
-                  % (backend, cfg.get("id")))
-            self._parts[cfg["id"]] = {"kind": "ha_switch", "backend": backend}
-            return
-
-        card.add_title(cfg.get("title", cfg["entity_id"]), font=lv.font_montserrat_24, color=COLORS["accent"])
-
-        switch = lv.switch(card.content_parent())
-        # Explizite Größe statt LVGL-Standardgröße (typischerweise nur ca.
-        # 45x22px) - auf einem 1280x720-Touchscreen mit ~300px breiten
-        # Kacheln braucht das sonst sehr präzises Treffen mit dem Finger.
-        # Deutlich größer für bequemes Antippen ohne mehrfach zielen zu müssen.
-        switch.set_size(96, 48)
-        _style_switch(switch)
-        # Zusätzlich der eigentliche TREFFBEREICH (nicht nur die sichtbare
-        # Größe) nach allen Seiten erweitert - reagiert jetzt auch, wenn
-        # man knapp daneben tippt, ohne dass der Schalter selbst optisch
-        # größer wirkt.
-        switch.set_ext_click_area(30)
-        card.place(switch)
-
-        # Text-Label unter dem Schalter ("AN"/"AUS") auf Wunsch entfernt -
-        # der Schalter selbst zeigt den Zustand ja schon. Label bleibt
-        # trotzdem bestehen (nur unsichtbar), damit der ganze restliche
-        # Aktualisierungscode (set_text() bei jedem Refresh/Toggle) nicht
-        # an jeder Stelle einzeln angepasst werden muss.
-        state_label = card.add_label("--", font=lv.font_montserrat_24, color=COLORS["fg_dim"])
-        state_label.add_flag(lv.obj.FLAG.HIDDEN)
-
-        entity_id = cfg["entity_id"]
-        domain = entity_id.split(".")[0]
-        parts = {"kind": "ha_switch", "backend": "ha", "switch": switch, "state_label": state_label,
-                 "entity_id": entity_id, "domain": domain}
-        switch.add_event_cb(self._make_ha_toggle_handler(domain, entity_id), lv.EVENT.VALUE_CHANGED, None)
-        self._parts[cfg["id"]] = parts
-
-    def _make_ha_toggle_handler(self, domain, entity_id):
-        """Geschlossen über domain/entity_id, siehe screens/room_dashboard.py
-        (Vorbild) für den TODO-Hinweis zu has_state(lv.STATE.CHECKED).
-        Absicherung gegen eine Exception (siehe lvgl_safety.py-Docstring
-        für die ausführliche Begründung) läuft jetzt über den
-        @lvgl_safe_callback-Decorator statt über ein eigenes try/except
-        (Optimierungs-Backlog Punkt 2)."""
-        @lvgl_safe_callback(label="HA-Schalter %s" % entity_id)
-        def _handler(e):
-            sw = e.get_target()
-            is_on = sw.has_state(lv.STATE.CHECKED)
-            # Nicht mehr blockierend im LVGL-Callback (frueher bis zu 5s Stillstand
-            # bei nicht erreichbarem HA): der Hintergrund-Thread sendet den
-            # ZULETZT gewuenschten Zustand (schnelles Hin-und-Her-Tippen: letzter
-            # Tipp gewinnt). Danach wird der HA-Status neu geholt (poll_network_state).
-            self._ha_desired[entity_id] = is_on
-            fetch_worker.bg_submit("ha_call:%s" % entity_id,
-                                    lambda: self._ha_send_desired(domain, entity_id))
-        return _handler
-
-    def _ha_send_desired(self, domain, entity_id):
-        """Laeuft im Hintergrund-Thread (KEIN LVGL-Zugriff!)."""
-        result = None
-        while True:
-            want = self._ha_desired.pop(entity_id, None)
-            if want is None:
-                break
-            result = self.ha_client.call_service(domain, "turn_on" if want else "turn_off", entity_id)
-        fetch_worker.bg_expire("ha_states")
-        return result
-
     # ---- Relais-Paar: BEIDE Schalter eines physischen Atom-Boards
     # UNTEREINANDER in EINER Kachel (Phase C - der
     # Nutzer hat zwei unabhängige Atom-Boards mit je 2 Relais, z.B.
@@ -783,23 +730,102 @@ class DashboardScreen(WidgetCatalogScreen):
             state_label.set_text(STRINGS["switch.on"] if is_on else STRINGS["switch.off"])
         return _handler
 
+    # ---- Schalter (Home Assistant, siehe config.py "home_assistant.enabled") ----
+    def _build_ha_switch(self, card, cfg):
+        backend = cfg.get("backend", "ha")
+        if backend != "ha":
+            # Alte Einzel-Atom-Schalter (Backend "atom") werden beim Laden
+            # zu relay_pair zusammengeführt (config.py) - falls doch noch
+            # einer auftaucht: nicht abstürzen, nur einen Hinweis zeigen.
+            card.add_title("? (unbekanntes Backend)", font=lv.font_montserrat_24, color=COLORS["red"])
+            print("_build_ha_switch(): unerwartetes Backend %r bei Widget %r übersprungen "
+                  "(Atom-Relais laufen über die Kachel \"Atom-Schalter\")."
+                  % (backend, cfg.get("id")))
+            self._parts[cfg["id"]] = {"kind": "ha_switch", "backend": backend}
+            return
+
+        card.add_title(cfg.get("title", cfg["entity_id"]), font=lv.font_montserrat_24, color=COLORS["accent"])
+
+        switch = lv.switch(card.content_parent())
+        # Explizite Größe statt LVGL-Standardgröße (typischerweise nur ca.
+        # 45x22px) - auf einem 1280x720-Touchscreen mit ~300px breiten
+        # Kacheln braucht das sonst sehr präzises Treffen mit dem Finger.
+        # Deutlich größer für bequemes Antippen ohne mehrfach zielen zu müssen.
+        switch.set_size(96, 48)
+        _style_switch(switch)
+        # Zusätzlich der eigentliche TREFFBEREICH (nicht nur die sichtbare
+        # Größe) nach allen Seiten erweitert - reagiert jetzt auch, wenn
+        # man knapp daneben tippt, ohne dass der Schalter selbst optisch
+        # größer wirkt.
+        switch.set_ext_click_area(30)
+        card.place(switch)
+
+        # Text-Label unter dem Schalter ("AN"/"AUS") auf Wunsch entfernt -
+        # der Schalter selbst zeigt den Zustand ja schon. Label bleibt
+        # trotzdem bestehen (nur unsichtbar), damit der ganze restliche
+        # Aktualisierungscode (set_text() bei jedem Refresh/Toggle) nicht
+        # an jeder Stelle einzeln angepasst werden muss.
+        state_label = card.add_label("--", font=lv.font_montserrat_24, color=COLORS["fg_dim"])
+        state_label.add_flag(lv.obj.FLAG.HIDDEN)
+
+        entity_id = cfg["entity_id"]
+        domain = entity_id.split(".")[0]
+        parts = {"kind": "ha_switch", "backend": "ha", "switch": switch, "state_label": state_label,
+                 "entity_id": entity_id, "domain": domain}
+        switch.add_event_cb(self._make_ha_toggle_handler(domain, entity_id), lv.EVENT.VALUE_CHANGED, None)
+        self._parts[cfg["id"]] = parts
+
+    def _make_ha_toggle_handler(self, domain, entity_id):
+        """Geschlossen über domain/entity_id, siehe screens/room_dashboard.py
+        (Vorbild) für den TODO-Hinweis zu has_state(lv.STATE.CHECKED).
+        Absicherung gegen eine Exception (siehe lvgl_safety.py-Docstring
+        für die ausführliche Begründung) läuft jetzt über den
+        @lvgl_safe_callback-Decorator statt über ein eigenes try/except
+        (Optimierungs-Backlog Punkt 2)."""
+        @lvgl_safe_callback(label="HA-Schalter %s" % entity_id)
+        def _handler(e):
+            sw = e.get_target()
+            is_on = sw.has_state(lv.STATE.CHECKED)
+            # Nicht mehr blockierend im LVGL-Callback (frueher bis zu 5s Stillstand
+            # bei nicht erreichbarem HA): der Hintergrund-Thread sendet den
+            # ZULETZT gewuenschten Zustand (schnelles Hin-und-Her-Tippen: letzter
+            # Tipp gewinnt). Danach wird der HA-Status neu geholt (poll_network_state).
+            self._ha_desired[entity_id] = is_on
+            fetch_worker.bg_submit("ha_call:%s" % entity_id,
+                                    lambda: self._ha_send_desired(domain, entity_id))
+        return _handler
+
+    def _ha_send_desired(self, domain, entity_id):
+        """Laeuft im Hintergrund-Thread (KEIN LVGL-Zugriff!)."""
+        result = None
+        while True:
+            want = self._ha_desired.pop(entity_id, None)
+            if want is None:
+                break
+            result = self.ha_client.call_service(domain, "turn_on" if want else "turn_off", entity_id)
+        fetch_worker.bg_expire("ha_states")
+        return result
+
 
     # ------------------------------------------------------------------
     # refresh() - erweitert WidgetCatalogScreen.refresh() (periodische API-
     # Fetches für die 16 Magic-Mirror-Widget-Typen) um die zwei weiteren
     # Aktualisierungswege der neu hinzugekommenen Widget-Typen:
     #   1. Lokale Sensoren (climate/air_quality_local/acoustic/equalizer/
+    #      noise_level) - jeden Zyklus frisch gelesen, kein Throttling
     #      acceleration) - jeden Zyklus frisch gelesen, kein Throttling
     #      nötig (genau wie früher in screens/environment.py::refresh()).
     #   2. Home-Assistant-Entitäten/Schalter (ha_entity/ha_switch) - EIN
     #      gebündelter get_states()-Aufruf für alle gleichzeitig, statt
     #      pro Widget einzeln (genau wie früher in
     #      screens/room_dashboard.py::refresh()).
+    #   2. Atom-Relais-Paare (relay_pair) - Abfrage im Hintergrund,
+    #      siehe poll_network_state().
     # ------------------------------------------------------------------
     def refresh(self, accel_reading=None, air_reading=None, mic_reading=None):
         super().refresh()  # Magic-Mirror-Widgets (kind-basierter _fetch_*-Dispatch)
         self._refresh_local_sensors(accel_reading, air_reading, mic_reading)
-        self._refresh_ha_entities()
+        self.poll_network_state()
 
     def _refresh_local_sensors(self, accel_reading=None, air_reading=None, mic_reading=None):
         # air_reading/mic_reading kommen jetzt normalerweise als Parameter
@@ -932,17 +958,11 @@ class DashboardScreen(WidgetCatalogScreen):
     def _refresh_ha_entities(self):
         # Home Assistant (aktuell deaktiviert, siehe config.py
         # "home_assistant.enabled") - ha_entity und ha_switch (nur noch
-        # Backend "ha", siehe _build_ha_switch()). Atom-Relais laufen
-        # separat über relay_pair-Widgets weiter unten (Phase C)
-        # - EIN get_status()-Aufruf PRO BOARD, da jeder davon
-        # ohnehin immer BEIDE Relais dieses einen Boards auf einmal liefert.
-        # Blockierende Netzwerk-Abrufe (HA/Atom) laufen ab jetzt im
-        # Hintergrund (fetch_worker.submit_cached) - frueher direkt hier im
-        # Hauptthread: bei nicht erreichbarer Gegenstelle stand die ganze
-        # Oberflaeche bis zu 5s still (je Atom-Board bzw. HA-Entity).
+        # Backend "ha", siehe _build_ha_switch()). Der Abruf läuft im
+        # Hintergrund (fetch_worker.submit_cached) und blockiert nie.
         self.poll_network_state()
 
-    # Wie oft HA/Atom im Hintergrund neu abgefragt werden (Sekunden)
+    # Wie oft HA und die Atom-Boards im Hintergrund neu abgefragt werden (Sekunden)
     NETWORK_POLL_S = 15
 
     def poll_network_state(self):
@@ -961,6 +981,7 @@ class DashboardScreen(WidgetCatalogScreen):
                 self._bg_seen["ha_states"] = seq
                 self._apply_ha_states(ha_parts, states)
 
+        # Atom-Relais-Paare
         for parts in self._parts.values():
             if parts["kind"] != "relay_pair":
                 continue
@@ -996,6 +1017,15 @@ class DashboardScreen(WidgetCatalogScreen):
                             self._apply_switch_state(switch_entry, was_on)
             fetch_worker.bg_expire("atom_status:%d" % board_index)  # Status bald neu lesen
 
+
+    def _apply_atom_status(self, parts, status):
+        for switch_entry in parts["switches"]:
+            if status.get("ok"):
+                key = "relay%s_state" % switch_entry["relay_id"]
+                self._apply_switch_state(switch_entry, bool(status.get(key)))
+            else:
+                switch_entry["state_label"].set_text(STRINGS["switch.na"])
+
     def _apply_ha_states(self, ha_parts, states):
         for parts in ha_parts:
             state = states.get(parts["entity_id"], {})
@@ -1012,14 +1042,6 @@ class DashboardScreen(WidgetCatalogScreen):
                     self._apply_switch_state(parts, state.get("state") == "on")
                 else:
                     parts["state_label"].set_text(STRINGS["switch.na"])
-
-    def _apply_atom_status(self, parts, status):
-        for switch_entry in parts["switches"]:
-            if status.get("ok"):
-                key = "relay%s_state" % switch_entry["relay_id"]
-                self._apply_switch_state(switch_entry, bool(status.get(key)))
-            else:
-                switch_entry["state_label"].set_text(STRINGS["switch.na"])
 
     def _apply_switch_state(self, parts, is_on):
         # set_state() statt Klick simulieren - löst KEIN VALUE_CHANGED
@@ -1066,6 +1088,12 @@ class DashboardScreen(WidgetCatalogScreen):
                     last_event_ts=accel_reading.quake.get("last_event_ts"),
                 )
 
+def _ext_index(sensor):
+    """'ext2' -> 1 (Index in external_sources/external_histories)."""
+    try:
+        return max(0, min(1, int(sensor[3:]) - 1))
+    except (TypeError, ValueError):
+        return 0
 
 # ---------------------------------------------------------------------------
 # Weitere CM4-SensorHub-Kacheln (siehe DashboardScreen._build_hub_tile)
@@ -1222,9 +1250,3 @@ def _temp_color(t):
     return "red" if t >= 75 else ("amber" if t >= 65 else "fg_dim")
 
 
-def _ext_index(sensor):
-    """'ext3' -> 2 (Index in external_sources/external_histories)."""
-    try:
-        return max(0, min(4, int(sensor[3:]) - 1))
-    except (TypeError, ValueError):
-        return 0

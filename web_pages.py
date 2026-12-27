@@ -13,6 +13,9 @@ web_server - ohne Import beim Laden, also ohne Kreis-Import.
 
 import sys
 
+import edition
+import layout_view
+
 try:
     import ujson as json
 except ImportError:
@@ -23,11 +26,29 @@ def _ws():
     """Das (fertig geladene) Modul web_server - erst beim Aufruf nachgeschlagen."""
     return sys.modules["web_server"]
 
+
+def _running_orientation(cfg):
+    """Ausrichtung, mit der das Gerät GERADE läuft (main.py setzt
+    web_server.get_orientation); ohne Gerät: die eingestellte."""
+    getter = getattr(sys.modules.get("web_server"), "get_orientation", None)
+    if getter is not None:
+        try:
+            return getter()
+        except Exception:
+            pass
+    return layout_view.orientation(cfg)
+
 IAQ_MODE_LABELS = {
     "fixed": "Fest (einmalig beim Boot kalibrieren)",
     "rolling": "Rollierend (passt sich laufend an)",
 }
-THEME_LABELS = {"dark": "Dunkel", "light": "Hell"}
+THEME_LABELS = {"dark": "Dunkel (Standard, Messing)", "light": "Hell", "night": "Nachtblau",
+                "terminal": "Terminal (Grün)", "contrast": "Hoher Kontrast", "custom": "Eigene Farben"}
+# Farbrollen fuer "Eigene Farben" (theme.py ROLES): (Schluessel, Name, wofuer)
+THEME_ROLE_LABELS = (("bg", "Hintergrund", "ganzer Bildschirm"), ("fg", "Text", "Werte, Titel"),
+                     ("fg_dim", "Gedimmter Text", "Einheiten, Nebenwerte"), ("fg_faint", "Schwacher Text", "Beschriftungen, Linien"),
+                     ("accent", "Akzent", "Überschriften, Hervorhebungen"), ("up", "Gut", "OK, steigend, grün"),
+                     ("amber", "Warnung", "gelbe Zustände"), ("red", "Alarm", "Störung, kritisch"))
 LANGUAGE_LABELS = {"de": "Deutsch", "en": "English"}
 
 # Fester Katalog aller "einfachen" Dashboard-Widget-Typen (kein Titel/Entity
@@ -38,6 +59,9 @@ LANGUAGE_LABELS = {"de": "Deutsch", "en": "English"}
 # die haben frei editierbaren Titel/Entity und werden separat behandelt
 # (siehe _dashboard_layout_rows_html).
 DASHBOARD_WIDGET_LABELS = {
+    "clock": "Uhr", "weather": "Wetter", "logo": "Logo (eigenes Bild)",
+    "dc_monitor": "KI-Widget (Status + KI-Kurzfassung als Text)",
+    "dc_monitor_light": "KI-Widget Ampel (KI-Einschätzung)",
     "climate": "Klima (Temperatur/Feuchte/Druck)",
     "pc_status": "Computer-Status (CPU/GPU)",
     "air_quality": "Luftqualitäts-Ampel",
@@ -46,7 +70,6 @@ DASHBOARD_WIDGET_LABELS = {
     "noise_level": "Lärmpegel (dB + Frequenzbalken)",
     "dc_monitor": "KI-Widget (Status + KI-Kurzfassung als Text)",
     "dc_monitor_light": "KI-Widget Ampel (KI-Einschätzung)",
-    "acceleration": "Beschleunigung",
     "clock": "Uhr", "calendar": "Kalender", "news": "News", "crypto": "Krypto",
     "weather": "Wetter", "stocks": "Aktien", "quote": "Zitat des Tages",
     "server_status": "Server-Status", "warnings": "Warnungen",
@@ -55,10 +78,11 @@ DASHBOARD_WIDGET_LABELS = {
     "compliments": "Komplimente", "todo": "Notizen",
     "logo": "Logo (eigenes Bild)",
     "env_sensor_mirror": "Umweltstation (Zusammenfassung)",
+    "wled_light": "WLED-Lichtsteuerung (alle Geräte synchron)",
+    "acceleration": "Erdbeben / Erschütterung (Tab5)",
     "relay_pair": "Atom-Relais-Paar (Licht/Steckdose o.ä.)",
     "bar_chart": "Balkendiagramm", "line_chart": "Liniendiagramm", "gauge": "Gauge",
-    "wled_light": "WLED-Lichtsteuerung (alle Geräte synchron)",
-    "pressure_diff": "Differenzdruck",
+    "pressure_diff": "Differenzdruck-Verlauf (SensorHub)",
     # CM4Stack SensorHub (siehe cm4_hub.py) - beliebig oft
     "hub_noise": "SensorHub-Lärmpegel",
     "hub_motion": "SensorHub-Erschütterung",
@@ -66,18 +90,27 @@ DASHBOARD_WIDGET_LABELS = {
     "hub_energy": "SensorHub-Energie",
     "hub_system": "SensorHub-Status (System)",
     "hub_diff": "SensorHub-Differenzdruck (Wert)",
+    "hub_lgph": "Kälteanlage log p-h-Diagramm",
+    "hub_lgph_values": "Kälteanlage Leistungsdaten (log p-h)",
+    "hub_hx": "Kühler h,x-Diagramm",
+    "hub_hx_values": "Kühler Leistungsdaten (h,x)",
 }
 # Beliebig oft instanziierbare Widget-Typen mit eigener "+"-Schaltfläche
 # (Titel in der Zeile, Entfernen-Knopf) - siehe _dashboard_layout_rows_html.
 CHART_WIDGET_TYPES = ("bar_chart", "line_chart", "pressure_diff", "gauge")
-HUB_WIDGET_TYPES = ("hub_noise", "hub_motion", "hub_cooling", "hub_energy", "hub_system", "hub_diff")
-# Klima/Luftqualität: eine Kachel, Quelle im Feld "sensor" (Tab5, Extern 1-5,
-# SensorHub-Slot, bei Klima auch eigene Adresse) - siehe _tile_source_options()
+HUB_WIDGET_TYPES = ("hub_noise", "hub_motion", "hub_cooling", "hub_energy", "hub_system", "hub_diff",
+                    "hub_lgph", "hub_lgph_values", "hub_hx", "hub_hx_values")
+# log-p-h-Kacheln mit eigenen Berechnungs-Einstellungen (Kältemittel ...)
+LGPH_WIDGET_TYPES = ("hub_lgph", "hub_lgph_values")
+# Diagramme und Leistungsdaten der Kälteanlage/des Kühlers (je 1x1 bis 2x2)
+PLANT_CHART_TYPES = ("hub_lgph", "hub_lgph_values", "hub_hx", "hub_hx_values")
+# Klima/Luftqualität: eine Kachel, Quelle im Feld "sensor" (Tab5, online:
+# Extern 1/2 oder eigene Adresse, hmi: SensorHub-Slot) - siehe _tile_source_options()
 SENSOR_TILE_TYPES = ("climate", "air_quality")
 HA_WIDGET_TYPES = ("ha_entity", "ha_switch")
 # Alle Typen, die beliebig oft vorkommen dürfen (Titel in der Zeile,
 # Entfernen-Knopf, im Menü "+ Kachel hinzufügen")
-MULTI_WIDGET_TYPES = SENSOR_TILE_TYPES + CHART_WIDGET_TYPES + HUB_WIDGET_TYPES + HA_WIDGET_TYPES
+MULTI_WIDGET_TYPES = SENSOR_TILE_TYPES + HA_WIDGET_TYPES + CHART_WIDGET_TYPES + HUB_WIDGET_TYPES
 # Erklärung je Hub-Kachel ohne Sensor-Auswahl (Details-Bereich im Editor)
 HUB_TILE_HINTS = {
     "hub_noise": "Pegel, Spitze und Leq vom Mikrofon am SensorHub (Bereich <code>noise</code>). Farbe nach "
@@ -94,28 +127,42 @@ HUB_TILE_HINTS = {
     "hub_diff": "Aktueller Differenzdruck, wie ihn der Hub berechnet (Sensoren, Nullabgleich und Umkehrung am Hub), "
                 "mit Mittel/Min/Max der letzten Minute sowie Temperatur- und Feuchte-Differenz. Für den Verlauf "
                 "das Differenzdruck-Diagramm mit Quelle \"SensorHub\" nehmen.",
+    "hub_hx": "Kühlermessung im h,x-Diagramm (Bereich <code>hx</code>): Luft vor und nach dem Kühler, "
+              "Kühler-Taupunkt K, Bypassfaktor, Entfeuchtung, Kühlmedium (t0 oder Wasser-Vorlauf) und mit dem "
+              "Luft-Volumenstrom die Kälteleistung. Gerechnet wird im SensorHub &ndash; Sensor-Slots, "
+              "Volumenstrom, Kühlmedium und Zuluft-Grenzen dort unter Settings &rarr; Sensor board &rarr; "
+              "h,x diagram. Das Diagramm zeigt darunter die Kälteleistung (bzw. &Delta;h) und K; alle Kennzahlen "
+              "zeigt die Kachel &quot;Kühler Leistungsdaten (h,x)&quot;. Größe 1&times;1 bis 2&times;2.",
+    "hub_hx_values": "Leistungsdaten der Kühlermessung (Bereich <code>hx</code>): Kälteleistung Q (bzw. &Delta;h) "
+                     "groß, Kühler-Taupunkt K und Bypassfaktor, darunter Luft vor/nach dem Kühler (t, rF, x, h, "
+                     "Taupunkt), &Delta;t/&Delta;x, Kühlmedium und &ndash; ab 2 Kacheln Höhe &ndash; der wichtigste "
+                     "Hinweis. Gerechnet wird im SensorHub (Einstellungen dort unter Settings &rarr; Sensor board "
+                     "&rarr; h,x diagram). Größe 1&times;1 bis 2&times;2; 2 Kacheln breit zeigt zwei Spalten.",
 }
 # Widget-Typen, die breiter als 1 Spalte sein dürfen (siehe SPAN_LIMITS in
 # screens/widget_catalog.py) - dupliziert statt importiert, damit web_server.py
 # nicht von einem lvgl-nahen Modul abhängt.
-DASHBOARD_SPAN_LIMITS = {"news": 4, "compliments": 4, "quote": 4, "clock": 2, "todo": 2, "logo": 2,
-                          "bar_chart": 2, "line_chart": 2, "wled_light": 2, "server_status": 2,
-                          "pressure_diff": 2, "noise_level": 2, "dc_monitor": 2, "gauge": 2,
-                          "hub_cooling": 2, "hub_energy": 2}
+DASHBOARD_SPAN_LIMITS = {"clock": 2, "logo": 2, "noise_level": 2, "dc_monitor": 2,
+                          "news": 4, "compliments": 4, "quote": 4, "todo": 2,
+                          "wled_light": 2, "server_status": 2,
+                          "bar_chart": 2, "line_chart": 2, "pressure_diff": 2, "gauge": 2,
+                          "hub_cooling": 2, "hub_energy": 2, "hub_lgph": 2, "hub_hx": 2,
+                          "hub_lgph_values": 2, "hub_hx_values": 2}
 # Analoge Begrenzung für row_span (Nutzerwunsch: Notiz-Widget soll auch
 # nach unten 2 Kacheln nutzen dürfen) - siehe screens/widget_catalog.py::
 # ROW_SPAN_LIMITS für dieselbe Begrenzung auf der Geräte-Seite.
-DASHBOARD_ROW_SPAN_LIMITS = {"todo": 2, "bar_chart": 2, "line_chart": 2, "wled_light": 2, "server_status": 2,
-                              "pressure_diff": 2, "noise_level": 2, "dc_monitor": 2, "gauge": 2,
+DASHBOARD_ROW_SPAN_LIMITS = {"noise_level": 2, "dc_monitor": 2,
+                              "todo": 2, "wled_light": 2, "server_status": 2, "news": 2,
+                              "bar_chart": 2, "line_chart": 2, "pressure_diff": 2, "gauge": 2,
                               "hub_noise": 2, "hub_motion": 2, "hub_cooling": 2, "hub_energy": 2,
-                              "hub_system": 2, "hub_diff": 2}
+                              "hub_system": 2, "hub_diff": 2, "hub_lgph": 2, "hub_hx": 2,
+                              "hub_lgph_values": 2, "hub_hx_values": 2}
 HA_TYPE_LABELS = {"ha_entity": "Anzeige (Sensor)", "ha_switch": "Schalter (Home Assistant)"}
 # "pressure_diff" ist bewusst NICHT hier drin (siehe CHART_TYPE_LABELS-
 # Nutzung unten in _widget_details_html()) - es hat einen festen Aufbau
-# (immer Liniendiagramm, immer Extern 1 vs. Extern 2), also kein
+# (immer Liniendiagramm, Differenzdruck des SensorHubs), also kein
 # Diagrammtyp-Auswahlfeld nötig, anders als bar_chart/line_chart.
 CHART_TYPE_LABELS = {"bar_chart": "Balkendiagramm", "line_chart": "Liniendiagramm"}
-PRESSURE_DIFF_SOURCE_LABELS = {"ext": "Extern 1 - Extern 2", "hub": "SensorHub (am Hub berechnet)"}
 # Dieselben Optionen wie screens/widget_catalog.py::CHART_METRICS/
 # CHART_RANGES_S (dupliziert statt importiert, gleicher Grund wie bei
 # SPAN_LIMITS oben).
@@ -137,6 +184,15 @@ PLANT_METRIC_LABELS = {
 }
 
 
+def _ext_source_names(cfg):
+    srcs = ((cfg or {}).get("room_sensor", {}) or {}).get("external_sources") or []
+    out = []
+    for i in range(MAX_EXTERNAL):
+        src = srcs[i] if i < len(srcs) else {}
+        out.append((src.get("name") or "Extern %d" % (i + 1), bool(src.get("base_url") and src.get("enabled"))))
+    return out
+
+
 def _metric_options(base_labels, selected):
     """Messgrößen-Auswahl mit zwei Gruppen: BME-Werte und Anlagenwerte des
     Hubs. dashboard.js blendet je nach gewählter Quelle die passende ein."""
@@ -148,8 +204,7 @@ def _metric_options(base_labels, selected):
 
 
 GAUGE_COLOR_LABELS = {"blue": "Blau", "red": "Rot", "yellow": "Amber", "green": "Grün"}
-CHART_SENSOR_LABELS = {"internal": "Intern", "ext1": "Extern 1", "ext2": "Extern 2",
-                       "ext3": "Extern 3", "ext4": "Extern 4", "ext5": "Extern 5"}
+CHART_SENSOR_LABELS = {"internal": "Tab5 (eigener BME688)"}
 HUB_SOURCE_PREFIX = "hub"
 # Gleiche Werte wie cm4_hub.ALARM_DEFAULTS (dupliziert: web_server.py importiert
 # keine Geräte-Module direkt, cm4_hub kann beim Seitenaufbau fehlen)
@@ -194,31 +249,23 @@ def _chart_sensor_labels(current=None):
     return labels
 
 
-def _ext_source_names(cfg):
-    srcs = ((cfg or {}).get("room_sensor", {}) or {}).get("external_sources") or []
-    out = []
-    for i in range(MAX_EXTERNAL):
-        src = srcs[i] if i < len(srcs) else {}
-        out.append((src.get("name") or "Extern %d" % (i + 1), bool(src.get("base_url") and src.get("enabled"))))
-    return out
-
-
 def _tile_source_options(cfg, wtype, current=None):
     """Auswahl "Messwerte von" der Klima-/Luftqualitäts-Kachel."""
     out = {"internal": "Tab5 (eigener BME688)"}
-    for i, (name, ok) in enumerate(_ext_source_names(cfg)):
-        key = "ext%d" % (i + 1)
-        if ok or key == current:
-            out[key] = "Extern %d: %s%s" % (i + 1, name, "" if ok else " (nicht eingerichtet)")
-    if _hub_configured() or (current and str(current).startswith(HUB_SOURCE_PREFIX)):
+    if edition.IS_ONLINE:
+        for i, (name, ok) in enumerate(_ext_source_names(cfg)):
+            key = "ext%d" % (i + 1)
+            if ok or key == current:
+                out[key] = "Extern %d: %s%s" % (i + 1, name, "" if ok else " (nicht eingerichtet)")
+        if wtype == "climate":
+            out["url"] = "Anderes Gerät (eigene Adresse)"
+    if edition.IS_HMI and (_hub_configured() or (current and str(current).startswith(HUB_SOURCE_PREFIX))):
         out.update(_hub_sensor_labels(current))
-    if wtype == "climate":
-        out["url"] = "Anderes Gerät (eigene Adresse)"
     return out
 
 
 def _tile_source_label(cfg, sensor):
-    """Kurzname einer Quelle für Titel/Vorschau ("Tab5", "Extern 1", ...)."""
+    """Kurzname einer Quelle für Titel/Vorschau ("Tab5", "Extern 1", "Hub ...")."""
     sensor = sensor or "internal"
     if sensor == "internal":
         return "Tab5"
@@ -245,18 +292,30 @@ CHART_RANGE_OPTIONS = [
 # der reinen config.json-Reihenfolge aus Phase B. ha_entity/ha_switch
 # laufen weiterhin separat (eigene, freie Titel/Entity-Felder statt eines
 # festen Katalog-Eintrags) und bekommen ihre eigene Kategorie ganz unten.
-DASHBOARD_CATEGORIES = [
-    ("Uhr & Kalender", ("clock", "calendar")),
-    ("News & Finanzen", ("news", "crypto", "stocks", "quote")),
-    ("Wetter & Warnungen", ("weather", "air_quality_mirror", "warnings", "elbe_pegel", "ews", "defcon")),
-    ("Sensoren (Tab5 & extern)",
-     ("climate", "air_quality", "acoustic", "equalizer", "noise_level", "acceleration", "env_sensor_mirror")),
-    ("Diagramme & Gauges", CHART_WIDGET_TYPES),
-    ("CM4 SensorHub", HUB_WIDGET_TYPES),
-    ("Computer, Server & KI", ("pc_status", "server_status", "dc_monitor", "dc_monitor_light")),
-    ("Schalter & Licht", ("relay_pair", "wled_light") + HA_WIDGET_TYPES),
-    ("Notizen & Bilder", ("compliments", "todo", "logo")),
-]
+_DASHBOARD_CATEGORIES = {
+    "online": [
+        ("Uhr & Kalender", ("clock", "calendar")),
+        ("News & Finanzen", ("news", "crypto", "stocks", "quote")),
+        ("Wetter & Warnungen", ("weather", "air_quality_mirror", "warnings", "elbe_pegel", "ews", "defcon")),
+        ("Sensoren (Tab5 & Extern 1/2)",
+         ("climate", "air_quality", "acoustic", "equalizer", "noise_level", "env_sensor_mirror")),
+        ("Computer, Server & KI", ("pc_status", "server_status", "dc_monitor", "dc_monitor_light")),
+        ("Schalter & Licht", ("relay_pair", "wled_light") + HA_WIDGET_TYPES),
+        ("Notizen & Bilder", ("compliments", "todo", "logo")),
+    ],
+    "hmi": [
+        ("Uhr, Wetter & Logo", ("clock", "weather", "logo")),
+        ("Sensoren (Tab5)",
+         ("climate", "air_quality", "acoustic", "equalizer", "noise_level", "acceleration", "env_sensor_mirror")),
+        ("Diagramme & Gauges", CHART_WIDGET_TYPES),
+        ("Kälte-Diagramme", PLANT_CHART_TYPES),
+        ("CM4 SensorHub", tuple(t for t in HUB_WIDGET_TYPES if t not in PLANT_CHART_TYPES)),
+        ("KI-Widgets", ("dc_monitor", "dc_monitor_light")),
+        ("Atom-Schalter", ("relay_pair",)),
+    ],
+}
+# Kategorien der aktiven Betriebsart (edition.py)
+DASHBOARD_CATEGORIES = _DASHBOARD_CATEGORIES[edition.NAME]
 
 
 def _esc(value):
@@ -324,46 +383,164 @@ def _position_grid_html(cols, rows, selected):
 # (Start/Dashboard/System) statt nur einem Zurück-Pfeil, seit es keine
 # Index-Liste mit vielen einzelnen Dashboard-Seiten mehr gibt.
 # ---------------------------------------------------------------------------
-MAX_EXTERNAL = 5   # externe Messgeräte, wie main.py::MAX_EXTERNAL
+MAX_EXTERNAL = edition.MAX_EXTERNAL   # externe Messgeräte (Extern 1/2)
+
+# Linien-Icons der oxinon-Designvorlage (aus static/icons.js) für Menü und Seitenliste
+_MENU_ICONS = {
+    "language": "<path d=\"M4 5h9M8.5 3v2M6 5c.6 3.2 2.7 6 6 7.5M11 5c-.8 3.7-3.4 6.9-7 8.5\"/><path d=\"M13 21l4-9 4 9M14.4 18h5.2\"/>",
+    "palette": "<path d=\"M12 3.5a8.5 8.5 0 1 0 0 17c1.2 0 1.8-.9 1.4-1.9-.4-1 .2-2 1.3-2h2.1A3.7 3.7 0 0 0 20.5 13 9 9 0 0 0 12 3.5z\"/><circle cx=\"7.5\" cy=\"11\" r=\"1.1\"/><circle cx=\"10.5\" cy=\"7.5\" r=\"1.1\"/><circle cx=\"15\" cy=\"7.8\" r=\"1.1\"/>",
+    "home": "<path d=\"M4 11l8-6.5 8 6.5\"/><path d=\"M6 9.5V20h12V9.5\"/><path d=\"M10 20v-5h4v5\"/>",
+    "thermometer": "<path d=\"M10 14.5V5a2 2 0 0 1 4 0v9.5a4 4 0 1 1-4 0z\"/><path d=\"M12 9v7.5\"/>",
+    "dashboard": "<rect x=\"3.5\" y=\"3.5\" width=\"7\" height=\"7\" rx=\"1.2\"/><rect x=\"13.5\" y=\"3.5\" width=\"7\" height=\"4.5\" rx=\"1.2\"/><rect x=\"13.5\" y=\"11\" width=\"7\" height=\"9.5\" rx=\"1.2\"/><rect x=\"3.5\" y=\"13.5\" width=\"7\" height=\"7\" rx=\"1.2\"/>",
+    "plug": "<path d=\"M9 3.5V8M15 3.5V8\"/><path d=\"M6.5 8h11v3a5.5 5.5 0 0 1-11 0z\"/><path d=\"M12 16.5v4\"/>",
+    "document": "<path d=\"M7 3h7l4 4v14H7z\"/><path d=\"M14 3v4h4\"/><path d=\"M9.5 12h6M9.5 15.5h6\"/>",
+    "snowflake": "<path d=\"M12 3v18M4.2 7.5l15.6 9M4.2 16.5l15.6-9\"/><path d=\"M9.6 4.6L12 6.6l2.4-2M9.6 19.4L12 17.4l2.4 2\"/><path d=\"M4.4 10.6l3-.9-.5-3.1M19.6 13.4l-3 .9.5 3.1M4.4 13.4l3 .9-.5 3.1M19.6 10.6l-3-.9.5-3.1\"/>",
+    "settings": "<circle cx=\"12\" cy=\"12\" r=\"3\"/><path d=\"M12 3v2.4M12 18.6V21M3 12h2.4M18.6 12H21M5.6 5.6l1.7 1.7M16.7 16.7l1.7 1.7M5.6 18.4l1.7-1.7M16.7 7.3l1.7-1.7\"/><circle cx=\"12\" cy=\"12\" r=\"6.6\"/>",
+    "braces": "<path d=\"M9 4.5H8a2 2 0 0 0-2 2V10l-2 2 2 2v3.5a2 2 0 0 0 2 2h1\"/><path d=\"M15 4.5h1a2 2 0 0 1 2 2V10l2 2-2 2v3.5a2 2 0 0 1-2 2h-1\"/>",
+    "globe": "<circle cx=\"12\" cy=\"12\" r=\"8.5\"/><path d=\"M3.5 12h17M12 3.5c2.5 2.6 2.5 14.4 0 17M12 3.5c-2.5 2.6-2.5 14.4 0 17\"/>",
+}
+
+
+def _svg(name):
+    return '<svg viewBox="0 0 24 24" aria-hidden="true">%s</svg>' % _MENU_ICONS.get(name, "")
+
 
 PAGE_SHELL = """<!DOCTYPE html>
-<html lang="de">
+<html lang="de" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__TITLE__</title>
+<link rel="icon" type="image/png" href="/static/logo.png">
+<!-- 1. Hell/Dunkel (Browser) und Farbschema (Einstellung des Tab5) sofort setzen, damit nichts aufblitzt -->
+<script src="/ui.js"></script>
+<!-- 2. Sprache der Web-UI (Deutsch im HTML, Englisch aus /static/en.js) -->
+<script src="/static/i18n.js?v=1"></script>
 __CHART_JS_TAG__
-<link rel="stylesheet" href="/static/style.css?v=15">
+<!-- 3. Design: oxinon-Designvorlage + Tab5-Seitenelemente -->
+<link rel="stylesheet" href="/static/layout.css?v=2">
+<link rel="stylesheet" href="/static/components.css?v=1">
+<link rel="stylesheet" href="/static/style.css?v=22">
+<script src="/static/icons.js?v=1"></script>
 </head>
 <body>
-<div class="wrap">
-<header class="top">
-  <div class="brand">
-    <picture><source srcset="/static/logo-dark.png" media="(prefers-color-scheme: dark)"><img class="logo" src="/static/logo-light.png" alt="The Technician - oxinon.com"></picture>
-    <span class="sep" aria-hidden="true"></span>
-    <div class="mark" aria-hidden="true">T5</div>
-    <div><h1>__HEADING__</h1><div class="sub">M5Stack Tab5 &middot; Web-UI</div></div>
-  </div>
-  <div class="pills">
-    <span id="hdr-wifi" class="pill"><i>&middot;</i>WLAN</span>
-    <span id="hdr-load" class="pill"><i>&middot;</i>Auslastung</span>
-  </div>
+<!-- Kopfzeile: Logo + Titel + Burger-Menü -->
+<header class="brand">
+  <a href="/" class="brand-home" aria-label="Zur Startseite">
+    <img src="/static/logo.png" alt="">
+    <div class="brand-text">
+      <div class="title">__BRAND_TITLE__</div>
+      <div class="domain">oxinon.com</div>
+    </div>
+  </a>
+  <button type="button" class="menu-btn" aria-label="Menü öffnen" aria-controls="menuPanel" aria-expanded="false" onclick="toggleMenu()">
+    <span class="menu-icon"><span></span><span></span><span></span></span>
+  </button>
 </header>
-<nav>
-  <a href="/" class="__NAV_START__">Start</a>
-  <a href="/sensors" class="__NAV_SENSORS__">Sensoren</a>
-  <a href="/dashboard" class="__NAV_DASHBOARD__">Dashboard</a>
-  <a href="/notes" class="__NAV_NOTES__">Notizen</a>
-  <a href="/switches" class="__NAV_SWITCHES__">Schalter</a>
-  <a href="/system" class="__NAV_SYSTEM__">System</a>
-</nav>
+
+<!-- Seitenpanel (Burger-Menü) -->
+<div class="settings-overlay" id="menuOverlay" onclick="closeMenu()"></div>
+<aside class="settings-panel" id="menuPanel" aria-label="Menü">
+  <div class="settings-header">
+    <span>Menü</span>
+    <button type="button" class="settings-close" onclick="closeMenu()" aria-label="Schließen">&#10005;</button>
+  </div>
+  <div class="settings-body">
+    <div class="settings-section-label">Einstellungen</div>
+    <div class="settings-row setting">
+      <span class="settings-row-icon">__ICON_language__</span>
+      <span class="settings-row-text">Sprache</span>
+      <select class="lang-sel" id="langSel" aria-label="Sprache" onchange="setLang(this.value)" data-noi18n>
+        <option value="de" lang="de">Deutsch</option>
+        <option value="en" lang="en">English</option>
+      </select>
+    </div>
+    <div class="settings-row setting">
+      <span class="settings-row-icon">__ICON_palette__</span>
+      <span class="settings-row-text">Farbschema</span>
+      <span class="opt-group" role="group" aria-label="Farbschema">
+        <button type="button" data-set-accent="blue" onclick="setAccent('blue')"><i class="swatch blue"></i><span>Blau</span></button>
+        <button type="button" data-set-accent="red" onclick="setAccent('red')"><i class="swatch red"></i><span>Rot</span></button>
+      </span>
+    </div>
+    <button type="button" class="settings-row" onclick="toggleDarkMode()">
+      <span class="settings-row-icon" id="themeIcon"></span>
+      <span class="settings-row-text">Dunkelmodus</span>
+      <span class="settings-row-badge" id="themeStateLabel">An</span>
+    </button>
+
+    <hr class="settings-divider">
+    <div class="settings-section-label">Seiten</div>
+    __MENU_ROWS__
+
+    <hr class="settings-divider">
+    <div class="settings-section-label">Info</div>
+    <a href="/api/all" target="_blank" class="settings-row">
+      <span class="settings-row-icon">__ICON_braces__</span>
+      <span class="settings-row-text"><span>Alle Daten (JSON)</span><span class="settings-row-sub">Messwerte, Verlauf, Zustand für Automatisierung und KI</span></span>
+      <span class="settings-row-arrow">&#8599;</span>
+    </a>
+    <a href="https://oxinon.com" target="_blank" rel="noopener" class="settings-row">
+      <span class="settings-row-icon">__ICON_globe__</span>
+      <span class="settings-row-text">oxinon.com</span>
+      <span class="settings-row-arrow">&#8599;</span>
+    </a>
+  </div>
+  <div class="settings-footer">&copy; 2026 oxinon.com</div>
+</aside>
+
+<!-- Inhalt: eine Hauptcard mit Panels -->
+<main class="container">
+<div class="card stack">
+  <div class="page-head">
+    <div>
+      <h2>__HEADING__</h2>
+      <p class="sub">__EDITION_TITLE__ &middot; Web-UI</p>
+    </div>
+    <div class="pills">
+      <span id="hdr-wifi" class="pill"><i>&middot;</i>WLAN</span>
+      <span id="hdr-load" class="pill"><i>&middot;</i>Auslastung</span>
+    </div>
+  </div>
 <script>
 window.CSRF_TOKEN = "__CSRF_TOKEN__";
 </script>
-<script src="/static/csrf.js?v=4"></script>
+<script src="/static/csrf.js?v=5"></script>
+<div class="wrap">
 __BODY__
 </div>
+</div>
+</main>
+<script src="/static/shell.js?v=1"></script>
 </body></html>"""
+
+for _n in ("language", "palette", "braces", "globe"):
+    PAGE_SHELL = PAGE_SHELL.replace("__ICON_%s__" % _n, _svg(_n))
+
+# Seiten der Web-UI: (Schlüssel, Pfad, Icon, Name, Unterzeile) - Burger-Menü
+_NAV_PAGES = (
+    ("start", "/", "home", "Start", "Was das Tab5 gerade anzeigt"),
+    ("sensors", "/sensors", "thermometer", "Sensoren", "Live-Werte, Quellen, Kalibrierung"),
+    ("dashboard", "/dashboard", "dashboard", "Dashboard", "Kacheln, Layout, Anzeige"),
+    ("switches", "/switches", "plug", "Schalter", "Atom-Relais"),
+    ("notes", "/notes", "document", "Notizen", "Notizen und Aufgaben"),                # nur online
+    ("kaelte", "/kaelte", "snowflake", "Kälte", "Kältekreis im log-p-h-Diagramm"),  # nur hmi
+    ("system", "/system", "settings", "System", "WLAN, Netzwerk, Betriebsart"),
+)
+
+
+def _nav_html(active):
+    """Menüzeilen der aktiven Betriebsart (die aktive Seite ist markiert)."""
+    rows = []
+    for key, href, icon, name, sub in _NAV_PAGES:
+        if (key == "notes" and not edition.IS_ONLINE) or (key == "kaelte" and not edition.IS_HMI):
+            continue
+        cur = key == active
+        rows.append('<a href="%s" class="settings-row%s><span class="settings-row-icon">%s</span>'
+                    '<span class="settings-row-text"><span>%s</span><span class="settings-row-sub">%s</span></span>'
+                    '<span class="settings-row-arrow">&#8250;</span></a>'
+                    % (href, ' active" aria-current="page"' if cur else '"', _svg(icon), name, sub))
+    return "\n    ".join(rows)
 
 
 def _shell(title, body, active, needs_chart=False):
@@ -371,6 +548,7 @@ def _shell(title, body, active, needs_chart=False):
     # Logo-Kürzel/der Unterzeile), der <title> des Browser-Tabs behält es.
     heading = title[7:] if title.startswith("Tab5 - ") else title
     html = PAGE_SHELL.replace("__TITLE__", _esc(title)).replace("__HEADING__", _esc(heading))
+    html = html.replace("__EDITION_TITLE__", _esc(edition.TITLE))
     html = html.replace("__BODY__", body)
     html = html.replace("__CSRF_TOKEN__", _ws().CSRF_TOKEN)
     # Chart.js (Optimierungs-Backlog Punkt 1) wird jetzt
@@ -382,18 +560,14 @@ def _shell(title, body, active, needs_chart=False):
     html = html.replace(
         "__CHART_JS_TAG__",
         '<script src="/static/chart.min.js?v=3"></script>' if needs_chart else "")
-    for key in ("start", "sensors", "dashboard", "notes", "switches", "system"):
-        html = html.replace("__NAV_%s__" % key.upper(), "active" if key == active else "")
+    html = html.replace("__MENU_ROWS__", _nav_html(active))
+    html = html.replace("__BRAND_TITLE__", _esc(edition.TITLE.upper()))
     return html
 
 
 # ---------------------------------------------------------------------------
-# Sensor-Dashboard-Seite (Phase B) - Live-Sensorwerte,
-# Zeitverlauf-Grafiken, IAQ-Kalibrierung UND alle Datenerfassungs-
-# Einstellungen, umgezogen von der früheren Start-Seite. Anders als dort
-# jetzt mit dynamisch VIELEN externen Quellen (0-2, siehe config.py
-# room_sensor.external_sources, Phase A) statt fest einer einzigen
-# hartcodierten "Extern (Core2-MiniDash)"-Linie.
+# Sensor-Seite - Live-Werte (Tab5 und, je nach Betriebsart, Extern 1/2 bzw.
+# CM4 SensorHub), Adressen der Quellen, IAQ-/Mikrofon-Kalibrierung und Daten-API.
 # ---------------------------------------------------------------------------
 def _sensors_page_html(cfg):
     return _shell("Tab5 - Sensor-Dashboard", _build_sensors_body(cfg), "sensors")
@@ -407,11 +581,11 @@ def _sensors_page_html(cfg):
 # Typen, die aus get_widget_snapshot() (siehe main.py/widget_catalog.py)
 # bedient werden, per data-id (Widget-id) statt data-type zugeordnet.
 SNAPSHOT_TYPES = ("weather", "news", "crypto", "stocks", "quote", "calendar",
-                   "warnings", "air_quality_mirror", "elbe_pegel", "ews",
-                   "defcon", "server_status", "pc_status")
+                  "warnings", "air_quality_mirror", "elbe_pegel", "ews",
+                  "defcon", "server_status", "pc_status", "dc_monitor", "dc_monitor_light")
 # Typen mit Live-Werten direkt aus main.py-Funktionen (kein Snapshot nötig).
-MIRROR_DIRECT_TYPES = ("climate", "air_quality", "acoustic", "acceleration",
-                        "climate_ext", "env_sensor_mirror")
+MIRROR_DIRECT_TYPES = ("climate", "air_quality", "acoustic", "noise_level", "acceleration",
+                       "climate_ext", "env_sensor_mirror")
 # Typen, deren Inhalt schon beim Rendern aus der Config feststeht (siehe
 # _mirror_grid_html() - "items" ist in config.json schon vorhanden, kein
 # Abruf/Snapshot nötig).
@@ -429,6 +603,8 @@ def _mirror_grid_html(cfg):
     active_id = cfg.get("screens", {}).get("active_dashboard_id")
     screen_cfg = next((p for p in profiles if p.get("id") == active_id),
                        profiles[0] if profiles else {})
+    # Layout der Ausrichtung, mit der das Gerät gerade läuft (quer/hochkant)
+    screen_cfg = layout_view.effective_profile(screen_cfg, _running_orientation(cfg))
     grid = screen_cfg.get("grid", {"cols": 4, "rows": 3})
     cols, rows = grid["cols"], grid["rows"]
     widgets = [w for w in screen_cfg.get("widgets", []) if w.get("enabled", True)]
@@ -458,10 +634,14 @@ def _mirror_grid_html(cfg):
                 title = "%s - %s" % (title, _tile_source_label(cfg, sensor))
         if wtype in ("ha_entity", "ha_switch"):
             data_attrs += ' data-entity="%s"' % _esc(w.get("entity_id", ""))
-        elif wtype == "relay_pair":
+        if wtype == "relay_pair":
             data_attrs += ' data-board="%d"' % w.get("board_index", 0)
 
-        if wtype == "compliments":
+        if wtype == "relay_pair":
+            labels = w.get("labels") or ["Relais 1", "Relais 2"]
+            content = '<div class="mirror-value" data-relay="1">%s: lädt...</div><div class="mirror-value" data-relay="2">%s: lädt...</div>' % (
+                _esc(labels[0] if len(labels) > 0 else "Relais 1"), _esc(labels[1] if len(labels) > 1 else "Relais 2"))
+        elif wtype == "compliments":
             items = [i for i in (w.get("items") or []) if i]
             content = ('<div class="mirror-value">%s</div>' % _esc(items[0])) if items else \
                 '<div class="mirror-value hint">Keine Komplimente konfiguriert.</div>'
@@ -473,10 +653,6 @@ def _mirror_grid_html(cfg):
             content = '<div class="mirror-value mirror-clock">--:--</div>'
         elif wtype == "logo":
             content = '<div class="mirror-value hint">Bild-Vorschau noch nicht verdrahtet - siehe Tab5.</div>'
-        elif wtype == "relay_pair":
-            labels = w.get("labels") or ["Relais 1", "Relais 2"]
-            content = '<div class="mirror-value" data-relay="1">%s: lädt...</div><div class="mirror-value" data-relay="2">%s: lädt...</div>' % (
-                _esc(labels[0] if len(labels) > 0 else "Relais 1"), _esc(labels[1] if len(labels) > 1 else "Relais 2"))
         elif wtype in MIRROR_DIRECT_TYPES or wtype in SNAPSHOT_TYPES or is_ha or wtype in HUB_WIDGET_TYPES:
             content = '<div class="mirror-value">lädt...</div>'
         else:
@@ -506,13 +682,14 @@ def _start_page_html(cfg):
                            profiles[0] if profiles else {"name": "Dashboard"})
     body = START_MIRROR_BODY.replace("__MIRROR_GRID__", _mirror_grid_html(cfg))
     body = body.replace("__SNAPSHOT_TYPES_JSON__", _json_script(list(SNAPSHOT_TYPES)))
+    body = body.replace("__MODE__", edition.NAME)
     body = body.replace("__ACTIVE_PROFILE_NAME__", _esc(active_profile.get("name", "Dashboard")))
     return _shell("Tab5 - %s" % active_profile.get("name", "Dashboard-Spiegel"), body, "start")
 
 
 START_MIRROR_BODY = """
 <div class="card">
-  <h2>Was das Tab5 gerade anzeigt (__ACTIVE_PROFILE_NAME__)</h2>
+  <h2><span>Was das Tab5 gerade anzeigt</span> (<span>__ACTIVE_PROFILE_NAME__</span>)</h2>
   <div class="hint">Live-Spiegel des gerade AKTIVEN Dashboard-Profils - Position/Breite
   wie auf dem Gerät, nur aktive Kacheln, mit Live-Werten für praktisch
   alle Typen (Ausnahmen: Uhr zeigt die Browser-Zeit, Logo-Bilder noch
@@ -523,9 +700,9 @@ START_MIRROR_BODY = """
 </div>
 
 <script>
-window.PAGE_DATA = {snapshotTypes: __SNAPSHOT_TYPES_JSON__};
+window.PAGE_DATA = {snapshotTypes: __SNAPSHOT_TYPES_JSON__, mode: "__MODE__"};
 </script>
-<script src="/static/start.js?v=7"></script>
+<script src="/static/start.js?v=14"></script>
 """
 
 
@@ -564,11 +741,19 @@ def _build_sensors_body(cfg):
         ext_fields["__EXT%d_ENABLED_CHECKED__" % i] = "checked" if s.get("enabled") else ""
 
     body = SENSORS_BODY
+    # Teile der Betriebsart (online: Extern 1/2, hmi: CM4 SensorHub) zuerst
+    # einsetzen - sie enthalten selbst Platzhalter, die unten ersetzt werden.
+    mode = "ONLINE" if edition.IS_ONLINE else "HMI"
+    for part in ("LIVE", "SOURCES", "API"):
+        body = body.replace("__SENSORS_%s_MODE__" % part, globals()["SENSORS_%s_%s" % (part, mode)])
     body = body.replace("__IAQ_MODE_OPTIONS__", iaq_mode_options)
     body = body.replace("__OFFSET_TEMP__", str(offsets.get("temp_c", 0.0)))
     body = body.replace("__OFFSET_HUMIDITY__", str(offsets.get("humidity", 0.0)))
     body = body.replace("__OFFSET_PRESSURE__", str(offsets.get("pressure_hpa", 0.0)))
     body = body.replace("__EXTERNAL_SOURCES_JSON__", external_sources_json)
+    body = body.replace("__MODE__", edition.NAME)
+    for placeholder, value in ext_fields.items():
+        body = body.replace(placeholder, value)
     hc = cfg.get("cm4_hub", {}) or {}
     body = body.replace("__CM4_ENABLED_CHECKED__", "checked" if hc.get("enabled") else "")
     body = body.replace("__CM4_BASE_URL__", _esc(hc.get("base_url") or ""))
@@ -581,8 +766,6 @@ def _build_sensors_body(cfg):
     for key, ph in (("superheat_min_k", "SH_MIN"), ("superheat_max_k", "SH_MAX"), ("hp_max_bar", "HP_MAX"),
                     ("lp_min_bar", "LP_MIN"), ("repeat_min", "REPEAT")):
         body = body.replace("__CM4_AL_%s__" % ph, "%g" % float(al.get(key) or 0))
-    for placeholder, value in ext_fields.items():
-        body = body.replace(placeholder, value)
     return body
 
 
@@ -594,16 +777,86 @@ SENSORS_BODY = """
 <h2 class="page-section" id="live">Live-Werte</h2>
 <div class="card">
   <div id="live-local">lade...</div>
-  <div id="live-external"></div>
-  <h3 class="sub-head">CM4 SensorHub</h3>
-  <div id="cm4-status">lade...</div>
-</div>
+__SENSORS_LIVE_MODE__</div>
 
 <h2 class="page-section" id="quellen">Quellen</h2>
 <div class="card">
-  <h2>Externe Messgeräte (Extern 1-5)</h2>
+__SENSORS_SOURCES_MODE__</div>
+
+<h2 class="page-section" id="kalibrierung">Kalibrierung</h2>
+<div class="card">
+  <h2>Tab5-Sensor (BME688)</h2>
+  <div class="row">
+    <div><label>IAQ-Baseline</label><select id="iaq-mode-select">__IAQ_MODE_OPTIONS__</select></div>
+  </div>
+  <div class="hint">IAQ "Fest": einmalige Kalibrierung aus den ersten Messungen nach dem Boot.
+  "Rollierend": die Baseline passt sich laufend an.</div>
+  <div class="metric-grid" style="margin-top:12px;"><div class="metric"><div class="label">Kalibrierungs-Konfidenz</div>
+  <div class="value" id="iaq-confidence">-</div></div></div>
+  <h3 class="sub-head">Korrekturwerte</h3>
+  <div class="hint">Werden zum Rohwert addiert, z.B. gegen die Eigenwärme des Gehäuses. Wirken sofort.</div>
+  <div class="row">
+    <div><label>Temperatur (°C)</label><input type="number" step="0.1" id="offset-temp" value="__OFFSET_TEMP__"></div>
+    <div><label>Feuchte (%)</label><input type="number" step="0.1" id="offset-humidity" value="__OFFSET_HUMIDITY__"></div>
+    <div><label>Luftdruck (hPa)</label><input type="number" step="0.1" id="offset-pressure" value="__OFFSET_PRESSURE__"></div>
+  </div>
+  <div class="btn-row">
+    <button onclick="saveSettings(); saveSensorOffsets();">Speichern</button>
+    <button class="secondary" onclick="recalibrate()">IAQ jetzt neu kalibrieren</button>
+  </div>
+  <div class="hint">Neu kalibrieren am besten direkt nach dem Lüften.</div>
+  <div id="save-status" class="save-status"></div>
+  <div id="iaq-save-status" class="save-status" hidden></div>
+  <div id="offsets-save-status" class="save-status"></div>
+  <div id="recalibrate-status" class="save-status"></div>
+</div>
+<div class="card">
+  <h2>Mikrofon (Pegel und Kalibrierung)</h2>
+  <div id="noise-status">lade...</div>
+  <div class="row">
+    <div><label>Kalibrier-Offset (dB)</label><input type="number" step="0.1" id="noise-cal"></div>
+    <div><label>Referenzpegel jetzt (dB)</label><input type="number" step="0.1" id="noise-ref"></div>
+  </div>
+  <div class="hint">Mit einem Messgerät oder einer Handy-App daneben den aktuellen Pegel ablesen,
+  als Referenzpegel eintragen und "Abgleichen" drücken - der Offset wird so angepasst, dass das
+  Tab5 denselben Wert zeigt (gilt für alle Lärm-Widgets).</div>
+  <div class="btn-row">
+    <button onclick="extrasSave('noise-save-status')">Speichern</button>
+    <button class="secondary" onclick="extrasCalibrate()">Abgleichen</button>
+    <button class="secondary" onclick="extrasPost('/api/noise-reset', {what: 'peak'}, 'noise-save-status')">Spitzenwert zurücksetzen</button>
+  </div>
+  <div id="noise-save-status" class="save-status"></div>
+</div>
+
+<h2 class="page-section" id="api">Daten-API</h2>
+<div class="card">
+  <h2>Daten-API (/api/data)</h2>
+  <div class="hint">Alle Messwerte in einem Aufruf, im gleichen JSON-Format wie früher der Core2 SensorHub
+__SENSORS_API_MODE__  <code>/api/data?since=&lt;seq&gt;&amp;wait=25</code> antwortet erst, wenn neue Messwerte da sind.</div>
+  <label class="layout-checkbox"><input type="checkbox" id="api-public">/api/data ohne Web-UI-Passwort erlauben (nur Messwerte)</label>
+  <div class="btn-row">
+    <button onclick="extrasSave('api-save-status')">Speichern</button>
+  </div>
+  <div id="api-save-status" class="save-status"></div>
+</div>
+
+<div class="hint">Rohdaten: <a href="/api/data">Daten-API (JSON)</a> &middot; <a href="/api/status">Aktuelle Messwerte (JSON)</a> &middot; <a href="/api/all">Alle Daten (JSON)</a></div>
+
+<script>
+window.PAGE_DATA = {externalSources: __EXTERNAL_SOURCES_JSON__, mode: "__MODE__"};
+</script>
+<script src="/static/sensors.js?v=17"></script>
+"""
+
+# Teile der Sensor-Seite je Betriebsart (siehe _sensors_page_html())
+SENSORS_LIVE_ONLINE = """  <div id="live-external"></div>
+"""
+SENSORS_LIVE_HMI = """  <h3 class="sub-head">CM4 SensorHub</h3>
+  <div id="cm4-status">lade...</div>
+"""
+SENSORS_SOURCES_ONLINE = """  <h2>Externe Messgeräte (Extern 1 und 2)</h2>
   <div class="hint">NanoC6, Atom o.ä. mit <code>/api/status</code>. Sie erscheinen bei den Live-Werten und sind
-  in Klima-, Luftqualitäts-, Diagramm- und Gauge-Kacheln als Quelle "Extern 1-5" wählbar.
+  in Klima- und Luftqualitäts-Kacheln als Quelle "Extern 1/2" wählbar.
   Änderungen wirken nach dem Speichern ohne Neustart (erste Werte nach bis zu 20 s).</div>
   <table class="ext-table">
     <thead><tr><th>#</th><th>Name</th><th>Adresse</th><th>an</th></tr></thead>
@@ -620,32 +873,12 @@ SENSORS_BODY = """
         <td><input type="text" id="ext2-base-url" value="__EXT2_BASE_URL__" placeholder="http://192.168.4.3"></td>
         <td class="ext-on"><input type="checkbox" id="ext2-enabled" __EXT2_ENABLED_CHECKED__ aria-label="Extern 2 aktiviert"></td>
       </tr>
-      <tr>
-        <td class="ext-num">3</td>
-        <td><input type="text" id="ext3-name" value="__EXT3_NAME__"></td>
-        <td><input type="text" id="ext3-base-url" value="__EXT3_BASE_URL__" placeholder="http://192.168.4.4"></td>
-        <td class="ext-on"><input type="checkbox" id="ext3-enabled" __EXT3_ENABLED_CHECKED__ aria-label="Extern 3 aktiviert"></td>
-      </tr>
-      <tr>
-        <td class="ext-num">4</td>
-        <td><input type="text" id="ext4-name" value="__EXT4_NAME__"></td>
-        <td><input type="text" id="ext4-base-url" value="__EXT4_BASE_URL__" placeholder="http://192.168.4.5"></td>
-        <td class="ext-on"><input type="checkbox" id="ext4-enabled" __EXT4_ENABLED_CHECKED__ aria-label="Extern 4 aktiviert"></td>
-      </tr>
-      <tr>
-        <td class="ext-num">5</td>
-        <td><input type="text" id="ext5-name" value="__EXT5_NAME__"></td>
-        <td><input type="text" id="ext5-base-url" value="__EXT5_BASE_URL__" placeholder="http://192.168.4.6"></td>
-        <td class="ext-on"><input type="checkbox" id="ext5-enabled" __EXT5_ENABLED_CHECKED__ aria-label="Extern 5 aktiviert"></td>
-      </tr>
     </tbody>
   </table>
   <button onclick="saveExternalSources()">Speichern</button>
   <div id="external-sources-save-status" class="save-status"></div>
-</div>
-
-<div class="card">
-  <h2>CM4 SensorHub</h2>
+"""
+SENSORS_SOURCES_HMI = """  <h2>CM4 SensorHub</h2>
   <div class="hint">Liefert unter <code>/api/data</code> bis zu 9 BME688-Sensoren, Differenzdruck, Lärm,
   Erschütterung, Kälteanlage und Energie. Die Sensoren sind im <a href="/dashboard">Dashboard-Editor</a>
   als Quelle "SensorHub: ..." wählbar, dazu gibt es eigene SensorHub-Kacheln. Wirkt ohne Neustart.</div>
@@ -679,91 +912,11 @@ SENSORS_BODY = """
   </div>
   <button onclick="saveCm4Hub()">Speichern</button>
   <div id="cm4-save-status" class="save-status"></div>
-</div>
-
-<h2 class="page-section" id="kalibrierung">Kalibrierung</h2>
-<div class="card">
-  <h2>Tab5-Sensor (BME688)</h2>
-  <div class="row">
-    <div><label>IAQ-Baseline</label><select id="iaq-mode-select">__IAQ_MODE_OPTIONS__</select></div>
-  </div>
-  <div class="hint">IAQ "Fest": einmalige Kalibrierung aus den ersten Messungen nach dem Boot.
-  "Rollierend": die Baseline passt sich laufend an.</div>
-  <div class="metric-grid" style="margin-top:12px;"><div class="metric"><div class="label">Kalibrierungs-Konfidenz</div>
-  <div class="value" id="iaq-confidence">-</div></div></div>
-  <h3 class="sub-head">Korrekturwerte</h3>
-  <div class="hint">Werden zum Rohwert addiert, z.B. gegen die Eigenwärme des Gehäuses. Wirken sofort.</div>
-  <div class="row">
-    <div><label>Temperatur (°C)</label><input type="number" step="0.1" id="offset-temp" value="__OFFSET_TEMP__"></div>
-    <div><label>Feuchte (%)</label><input type="number" step="0.1" id="offset-humidity" value="__OFFSET_HUMIDITY__"></div>
-    <div><label>Luftdruck (hPa)</label><input type="number" step="0.1" id="offset-pressure" value="__OFFSET_PRESSURE__"></div>
-  </div>
-  <div class="btn-row">
-    <button onclick="saveSettings(); saveSensorOffsets();">Speichern</button>
-    <button class="secondary" onclick="recalibrate()">IAQ jetzt neu kalibrieren</button>
-  </div>
-  <div class="hint">Neu kalibrieren am besten direkt nach dem Lüften.</div>
-  <div id="save-status" class="save-status"></div>
-  <div id="iaq-save-status" class="save-status" hidden></div>
-  <div id="offsets-save-status" class="save-status"></div>
-  <div id="recalibrate-status" class="save-status"></div>
-</div>
-<div class="card">
-  <h2>Differenzdruck (Extern 1 - Extern 2)</h2>
-  <div id="dp-status">lade...</div>
-  <label class="layout-checkbox"><input type="checkbox" id="dp-invert">Umkehren (Extern 2 - Extern 1)</label>
-  <label>Nullpunkt (Pa)</label>
-  <input type="number" step="0.01" id="dp-zero">
-  <div class="hint">Nullabgleich: beide Sensoren nebeneinander legen (gleicher Luftdruck) und
-  "Nullabgleich" drücken - der aktuelle Rohwert wird als Nullpunkt gespeichert. Das
-  Differenzdruck-Widget zeigt den Wert mit diesem Nullpunkt, auch rückwirkend für den
-  angezeigten Verlauf.</div>
-  <div class="btn-row">
-    <button onclick="extrasSave('dp-save-status')">Speichern</button>
-    <button class="secondary" onclick="extrasPost('/api/diff-zero', {action: 'zero'}, 'dp-save-status')">Nullabgleich</button>
-    <button class="secondary" onclick="extrasPost('/api/diff-zero', {action: 'reset'}, 'dp-save-status')">Zurücksetzen</button>
-  </div>
-  <div id="dp-save-status" class="save-status"></div>
-</div>
-
-<div class="card">
-  <h2>Mikrofon (Pegel und Kalibrierung)</h2>
-  <div id="noise-status">lade...</div>
-  <div class="row">
-    <div><label>Kalibrier-Offset (dB)</label><input type="number" step="0.1" id="noise-cal"></div>
-    <div><label>Referenzpegel jetzt (dB)</label><input type="number" step="0.1" id="noise-ref"></div>
-  </div>
-  <div class="hint">Mit einem Messgerät oder einer Handy-App daneben den aktuellen Pegel ablesen,
-  als Referenzpegel eintragen und "Abgleichen" drücken - der Offset wird so angepasst, dass das
-  Tab5 denselben Wert zeigt (gilt für alle Lärm-Widgets).</div>
-  <div class="btn-row">
-    <button onclick="extrasSave('noise-save-status')">Speichern</button>
-    <button class="secondary" onclick="extrasCalibrate()">Abgleichen</button>
-    <button class="secondary" onclick="extrasPost('/api/noise-reset', {what: 'peak'}, 'noise-save-status')">Spitzenwert zurücksetzen</button>
-  </div>
-  <div id="noise-save-status" class="save-status"></div>
-</div>
-
-<h2 class="page-section" id="api">Daten-API</h2>
-<div class="card">
-  <h2>Daten-API (/api/data)</h2>
-  <div class="hint">Alle Messwerte in einem Aufruf, im gleichen JSON-Format wie früher der Core2 SensorHub
-  (Schema "core2-sensorhub.data/1"): Extern 1/2, Differenzdruck mit Nullabgleich, Mikrofon und
-  Beschleunigung des Tab5 - z.B. für einen Tracker, der die Werte regelmäßig abholt. Long-Poll:
-  <code>/api/data?since=&lt;seq&gt;&amp;wait=25</code> antwortet erst, wenn neue Messwerte da sind.</div>
-  <label class="layout-checkbox"><input type="checkbox" id="api-public">/api/data ohne Web-UI-Passwort erlauben (nur Messwerte)</label>
-  <div class="btn-row">
-    <button onclick="extrasSave('api-save-status')">Speichern</button>
-  </div>
-  <div id="api-save-status" class="save-status"></div>
-</div>
-
-<div class="hint">Rohdaten: <a href="/api/data">Daten-API (JSON)</a> &middot; <a href="/api/status">Aktuelle Messwerte (JSON)</a> &middot; <a href="/api/all">Alle Daten (JSON)</a></div>
-
-<script>
-window.PAGE_DATA = {externalSources: __EXTERNAL_SOURCES_JSON__};
-</script>
-<script src="/static/sensors.js?v=13"></script>
+"""
+SENSORS_API_ONLINE = """  (Schema "core2-sensorhub.data/1"): Extern 1/2, Differenzdruck Extern 1 - Extern 2 und das Mikrofon
+  des Tab5 - z.B. für einen Tracker, der die Werte regelmäßig abholt. Long-Poll:
+"""
+SENSORS_API_HMI = """  (Schema "core2-sensorhub.data/1"): Mikrofon und Beschleunigung des Tab5 - z.B. für einen Tracker, der die Werte regelmäßig abholt. Long-Poll:
 """
 
 
@@ -779,6 +932,25 @@ def _secret_placeholder(value, default=""):
     if value:
         return "•••• gespeichert - leer lassen = unverändert, - = löschen"
     return default
+
+
+def _meter_names_value(sel):
+    if isinstance(sel, (list, tuple)):
+        sel = ", ".join(str(s) for s in sel)
+    return sel or ""     # w ist in _widget_details_html schon escaped
+
+
+def _hub_meter_hint():
+    """Namen der Energiezähler, die der SensorHub gerade meldet."""
+    hub = getattr(_ws(), "cm4_hub", None)
+    try:
+        energy = hub.section("energy") if hub is not None else {}
+    except Exception:
+        energy = {}
+    names = [m.get("name") for m in (energy.get("meters") or []) if m.get("name")]
+    if not names:
+        return "Der SensorHub meldet gerade keine Energiezähler."
+    return "Zähler am SensorHub: " + ", ".join("<code>%s</code>" % _esc(n) for n in names) + "."
 
 
 def _widget_details_html(w):
@@ -842,13 +1014,24 @@ def _widget_details_html(w):
         )
         return (
             '<details class="widget-details" open>'
-            '<summary>RSS-Quellen &amp; Einstellungen</summary>'
-            '<div class="hint">Bis zu 6 Quellen, rotiert bei jedem Refresh eine weiter.</div>'
+            '<summary>Titel, RSS-Quellen &amp; Anzeige</summary>'
+            '<div class="row">'
+            '<div><label>Titel der Kachel</label>'
+            '<input type="text" class="f-title" value="%s" maxlength="24" placeholder="Nachrichten"></div>'
+            '<div><label>Anzeigedauer je Meldung (Sekunden)</label>'
+            '<input type="number" class="f-rotation" min="4" max="120" value="%s"></div>'
+            '<div><label>Max. Meldungen pro Quelle</label>'
+            '<input type="number" class="f-max-items" min="1" max="15" value="%s"></div>'
+            '</div>'
+            '<label class="layout-checkbox"><input type="checkbox" class="f-news-text" %s>'
+            'Kurztext der Meldung unter der Schlagzeile anzeigen</label>'
+            '<div class="hint">Titel leer lassen = „Nachrichten“. Unter dem Titel stehen Quelle, Uhrzeit der Meldung '
+            'und Nummer (z.B. 2/5). Mehr Text passt mit 2 Kacheln Höhe und 2–4 Kacheln Breite. '
+            'Bis zu 6 Quellen (RSS oder Atom), bei jedem Abruf kommt die nächste dran.</div>'
             '%s'
-            '<label>Max. Schlagzeilen pro Quelle</label>'
-            '<input type="number" class="f-max-items" value="%s">'
             '</details>'
-        ) % (rows_html, w.get("max_items", 5))
+        ) % (_esc(w.get("title", "")), w.get("rotation_s", 8), w.get("max_items", 5),
+             "checked" if w.get("show_text", True) else "", rows_html)
 
     if wtype == "crypto":
         return (
@@ -988,18 +1171,16 @@ def _widget_details_html(w):
             '<div><label>Messgröße</label><select class="f-chart-metric">%s</select></div>'
             '<div><label>Zeitraum</label><select class="f-chart-range">%s</select></div>'
             '</div>'
-            '<div class="hint">"Extern 1"/"Extern 2" beziehen sich auf die unter '
-            '<a href="/sensors">/sensors</a> konfigurierten externen '
-            'BME688-Quellen, "SensorHub: ..." auf die Sensoren des CM4-SensorHubs (ebenfalls '
-            'unter /sensors einzuschalten). Zeigt nur, was das Tab5 bereits im Arbeitsspeicher an Verlauf hat '
+            '<div class="hint">"SensorHub: ..." sind die Sensoren des CM4-SensorHubs (unter '
+            '<a href="/sensors">/sensors</a> einzuschalten). Zeigt nur, was das Tab5 bereits im Arbeitsspeicher an Verlauf hat '
             '(bis zu 6 h) - kein zusätzlicher Netzwerk-Abruf.</div>'
             '</details>'
         ) % (sensor_options, metric_options, range_options)
 
     if wtype == "gauge":
-        sensor_options = "".join(_option(k, w.get("sensor", "ext1"), v)
+        sensor_options = "".join(_option(k, w.get("sensor", PLANT_SOURCE), v)
                                  for k, v in _chart_sensor_labels(w.get("sensor")).items())
-        metric_options = _metric_options(GAUGE_METRIC_LABELS, w.get("metric", "pressure_bar"))
+        metric_options = _metric_options(GAUGE_METRIC_LABELS, w.get("metric", "hp_bar"))
         low_options = "".join(_option(k, w.get("low_color", "blue"), v) for k, v in GAUGE_COLOR_LABELS.items())
         high_options = "".join(_option(k, w.get("high_color", "red"), v) for k, v in GAUGE_COLOR_LABELS.items())
 
@@ -1038,9 +1219,8 @@ def _widget_details_html(w):
             '<div class="hint">Beispiel: Skala 0 bis 35 bar, grün von 5 bis 25, amber bis 30 - darüber rot, unter 5 blau. '
             'Reihenfolge auf der Skala: Farbe unten, Amber, Grün, Amber, Farbe oben. Die Farben sind die des '
             'Tab5-Farbschemas (hell/dunkel). '
-            'Den Namen (z.B. "Hochdruck") oben im Feld "Titel" eintragen. "Druck (bar)" kommt vom '
-            '4-20-mA-Messgerät (in Vorbereitung); bis dahin zeigt das Gauge "--". Der Sensor ist eine der '
-            'Quellen von <a href="/sensors">/sensors</a>.</div>'
+            'Den Namen (z.B. "Hochdruck") oben im Feld "Titel" eintragen. Ohne aktuellen Messwert zeigt '
+            'das Gauge "--". Der SensorHub wird unter <a href="/sensors">/sensors</a> eingerichtet.</div>'
             '</details>'
         ) % (sensor_options, metric_options, _esc(str(w.get("decimals", 1))),
              _num("scale_min", 0), _num("scale_max", 35), _opt("yellow_min"), _num("green_min", 5),
@@ -1048,31 +1228,65 @@ def _widget_details_html(w):
              low_options, high_options)
 
     if wtype == "pressure_diff":
-        # Fester Aufbau (immer Extern 1 vs. Extern 2, immer Liniendiagramm,
-        # siehe screens/widget_catalog.py::_build_pressure_diff()) - kein
-        # Sensor/Messgröße-Auswahlfeld nötig, anders als bei bar_chart/
-        # line_chart oben.
         range_options = "".join(
             '<option value="%d" %s>%s</option>' % (
                 seconds, "selected" if w.get("range_s", 3600) == seconds else "", label)
             for seconds, label in CHART_RANGE_OPTIONS
         )
-        source_options = "".join(_option(k, w.get("source", "ext"), v) for k, v in PRESSURE_DIFF_SOURCE_LABELS.items())
         return (
             '<details class="widget-details" open>'
-            '<summary>Quelle &amp; Zeitraum</summary>'
+            '<summary>Zeitraum</summary>'
             '<div class="row">'
-            '<div><label>Quelle</label><select class="f-diff-source">%s</select></div>'
             '<div><label>Zeitraum</label><select class="f-chart-range">%s</select></div>'
             '</div>'
-            '<div class="hint">"Extern 1 - Extern 2": Differenzdruck in Pa mit dem '
-            'Nullabgleich und der Umkehrung von <a href="/sensors">/sensors</a> '
-            '&rarr; Differenzdruck (derselbe Wert wie dort). Ein neuer Nullabgleich gilt sofort für den '
-            'ganzen angezeigten Zeitraum. "SensorHub": der Differenzdruck, den der CM4-SensorHub selbst '
-            'berechnet (Sensoren, Nullabgleich und Umkehrung werden am Hub eingestellt). '
+            '<div class="hint">Verlauf des Differenzdrucks, den der CM4-SensorHub berechnet '
+            '(Sensoren, Nullabgleich und Umkehrung werden am Hub eingestellt). '
             'Verlauf aus dem Arbeitsspeicher (bis zu 6 h).</div>'
             '</details>'
-        ) % (source_options, range_options)
+        ) % range_options
+
+    if wtype in LGPH_WIDGET_TYPES:
+        import lgph   # nur Betriebsart "hmi"
+        ref_opts = _option("", w.get("refrigerant", ""), "automatisch (vom SensorHub)") + "".join(
+            _option(r, w.get("refrigerant", ""), r) for r in lgph.REFRIGERANTS)
+        mode_opts = "".join(_option(k, w.get("pressure_mode", "auto"), v) for k, v in (
+            ("auto", "automatisch erkennen"), ("gauge", "Überdruck (Manometer, +1 bar)"), ("abs", "absolut")))
+        return (
+            '<details class="widget-details" open>'
+            '<summary>Kältemittel &amp; Berechnung</summary>'
+            '<div class="row">'
+            '<div><label>Kältemittel</label><select class="f-lgph-ref">%s</select></div>'
+            '<div><label>Drücke vom Hub sind</label><select class="f-lgph-pmode">%s</select></div>'
+            '<div><label>Isentroper Wirkungsgrad Verdichter</label>'
+            '<input type="number" class="f-lgph-eta" min="0.3" max="1" step="0.01" value="%s"></div>'
+            '</div>'
+            '<div class="row">'
+            '<div><label>Wasser-Volumenstrom (m³/h, 0 = unbekannt)</label>'
+            '<input type="number" class="f-lgph-flow" min="0" step="0.1" value="%s"></div>'
+            '<div><label>Wärmekapazität Wasser/Sole (kJ/kg K)</label>'
+            '<input type="number" class="f-lgph-cp" min="2" max="4.3" step="0.01" value="%s"></div>'
+            '</div>'
+            '<div class="row">'
+            '<div><label>Energiezähler für den EER (Namen mit Komma, leer = alle)</label>'
+            '<input type="text" class="f-lgph-meters" value="%s" placeholder="alle Zähler"></div>'
+            '<div><label>Motorwirkungsgrad (nur für die Schätzung)</label>'
+            '<input type="number" class="f-lgph-etam" min="0.5" max="1" step="0.01" value="%s"></div>'
+            '</div>'
+            '<div class="hint">%s EER = Kälteleistung / elektrische Leistung. Mit Wasser-Volumenstrom ist der '
+            'EER <b>gemessen</b> (Kälteleistung aus dem Kaltwasser). Ohne Volumenstrom wird er aus der '
+            'elektrischen Leistung <b>geschätzt</b> (Massenstrom = P_el x Motorwirkungsgrad / w) - dann ist er '
+            'nur Motorwirkungsgrad x COP, liefert aber Q0/Qc in kW.</div>'
+            '<div class="hint">Zeichnet den Kreislauf aus Hoch-/Niederdruck, Sauggas- und Flüssigkeitstemperatur '
+            'des SensorHubs ins log-p-h-Diagramm und zeigt COP, q0, w, qc, Carnot-Gütegrad, Druckverhältnis, '
+            'Flashgas und die geschätzte Heißgastemperatur (es gibt keinen Heißgasfühler - Punkt 2 kommt aus '
+            'der Isentrope und dem Wirkungsgrad). Mit dem Wasser-Volumenstrom zusätzlich Q0/Qc in kW und der '
+            'Massenstrom, mit dem Energiezähler des Hubs die reale Leistungszahl.</div>'
+            '<div class="hint">%s Größe 1x1 bis 2x2. Große Ansicht im Browser: <a href="/kaelte">Kälte</a>.</div>'
+            '</details>'
+        ) % (ref_opts, mode_opts, _esc(str(w.get("eta_is", lgph.DEFAULT_ETA_IS))),
+             _esc(str(w.get("water_flow_m3h", 0))), _esc(str(w.get("water_cp", lgph.WATER_CP))),
+             _meter_names_value(w.get("energy_meters")), _esc(str(w.get("eta_motor", lgph.DEFAULT_ETA_MOTOR))),
+             _hub_meter_hint(), LGPH_TILE_HINTS[wtype])
 
     if wtype in HUB_TILE_HINTS:
         return (
@@ -1100,10 +1314,10 @@ def _widget_details_html(w):
             '<div class="row"><div><label>Messwerte von</label>'
             '<select class="f-tile-sensor" onchange="tileSensorChanged(this)">%s</select></div></div>'
             '%s'
-            '<div class="hint">Tab5 = eigener BME688. "Extern 1-5" und der CM4-SensorHub werden unter '
+            '<div class="hint">Tab5 = eigener BME688. %s '
             '<a href="/sensors">/sensors</a> eingerichtet. Titel leer lassen = Name der Quelle.</div>'
             '</details>'
-        ) % (options, url_field)
+        ) % (options, url_field, '"Extern 1/2" werden unter' if edition.IS_ONLINE else "Der CM4-SensorHub wird unter")
 
     if wtype == "compliments":
         return (
@@ -1220,13 +1434,9 @@ def _widget_block_html(w, grid, cfg=None, new=False):
     cols = grid["cols"]
     wtype = w.get("type")
     is_ha = wtype in ("ha_entity", "ha_switch")
-    # Diagramm-Widgets (Nutzerwunsch: über ein "+"-Menü hinzufügbar/
-    # editierbar/löschbar) sind - wie ha_entity/ha_switch - beliebig
-    # oft instanziierbar, statt eines festen Katalog-Eintrags mit
-    # genau einer Instanz. Anders als bei HA-Kacheln kommt ihr
-    # Sensor/Messgröße/Zeitraum aber über die normale Details-Sektion
-    # (siehe _widget_details_html) - hier nur der frei editierbare
-    # Titel in der Zeile selbst plus der (nicht änderbare) Diagrammtyp.
+    # Klima/Luftqualität sind - wie ha_entity/ha_switch - beliebig oft
+    # instanziierbar (Titel in der Zeile, Entfernen-Knopf); ihre Quelle
+    # steht in der Details-Sektion (siehe _widget_details_html).
     is_chart = wtype in MULTI_WIDGET_TYPES and not is_ha
     checked = "checked" if w.get("enabled", True) else ""
     pos_field_html = _position_grid_html(cols, grid["rows"], w.get("position", "r1-c1"))
@@ -1271,23 +1481,9 @@ def _widget_block_html(w, grid, cfg=None, new=False):
     else:
         row_span_field = ""
 
-    if is_ha:
-        type_options = "".join(_option(t, wtype, label) for t, label in HA_TYPE_LABELS.items())
-        # Schalter/Anzeigen sind seit Phase C NUR
-        # noch Home Assistant - Atom-Relais laufen über das eigene
-        # "relay_pair"-Widget (siehe Zweig unten), kein Backend-
-        # Auswahlfeld hier mehr nötig.
-        label_field = (
-            '<input type="text" class="title-input" value="%s" placeholder="Titel">'
-            '<input type="text" class="entity-input" value="%s" placeholder="entity_id">'
-            '<select class="type-select">%s</select>'
-        ) % (_esc(w.get("title", "")), _esc(w.get("entity_id", "")), type_options)
-    elif wtype == "relay_pair":
-        # Ein Widget pro physischem Atom-Board mit ZWEI frei
-        # beschriftbaren Relais (Phase C) -
-        # "board_index" (welches der beiden Boards) ist fest und wird
-        # hier nur angezeigt, nicht editiert - welches Board gemeint
-        # ist, ergibt sich aus der Config, nicht aus dem Editor.
+    if wtype == "relay_pair":
+        # Eine Kachel pro Atom-Board mit ZWEI frei beschriftbaren Relais;
+        # das Board selbst (Name/Adresse) wird unter /switches eingestellt.
         labels = w.get("labels") or ["Relais 1", "Relais 2"]
         board_index = w.get("board_index", 0)
         label_field = (
@@ -1298,6 +1494,13 @@ def _widget_block_html(w, grid, cfg=None, new=False):
             'placeholder="Bezeichnung Relais 2" style="width:150px;">'
         ) % (_esc(_atom_board_name(cfg, board_index)),
              _esc(labels[0] if len(labels) > 0 else ""), _esc(labels[1] if len(labels) > 1 else ""))
+    elif is_ha:
+        type_options = "".join(_option(t, wtype, label) for t, label in HA_TYPE_LABELS.items())
+        label_field = (
+            '<input type="text" class="title-input" value="%s" placeholder="Titel">'
+            '<input type="text" class="entity-input" value="%s" placeholder="entity_id">'
+            '<select class="type-select">%s</select>'
+        ) % (_esc(w.get("title", "")), _esc(w.get("entity_id", "")), type_options)
     elif is_chart:
         # "pressure_diff" ist bewusst nicht in CHART_TYPE_LABELS
         # (fester Aufbau statt wählbarem Diagrammtyp, siehe dortigen
@@ -1320,7 +1523,7 @@ def _widget_block_html(w, grid, cfg=None, new=False):
     # Reihenfolge in der Zeile (Nutzerwunsch): Titel, dann eine Spalte
     # mit "an"-Checkbox + Breiten-Auswahl darunter, dann das
     # Klick-Raster IMMER ganz rechts (margin-left:auto in CSS), zum
-    # Schluss der Entfernen-Button bei HA-Kacheln.
+    # Schluss der Entfernen-Button bei HA- und mehrfach verwendbaren Kacheln.
     controls_col = (
         '<div class="widget-controls-col">'
         '<label class="layout-checkbox"><input type="checkbox" class="enabled-cb" %s>an</label>'
@@ -1344,7 +1547,6 @@ def _widget_block_html(w, grid, cfg=None, new=False):
         # Übersicht: Details erst auf Klick aufklappen
         details_html = details_html.replace('<details class="widget-details" open>', '<details class="widget-details">')
     return '<div class="widget-block" data-widget="%s">%s%s</div>' % (widget_json, row_html, details_html)
-
 
 
 def _widget_sort_key(w):
@@ -1399,24 +1601,46 @@ def _dashboard_layout_rows_html(widgets, grid, cfg=None):
          "".join(lib_sections))
 
 
+# Was die beiden log-p-h-Kacheln zeigen (Einstellungen sind bei beiden gleich)
+LGPH_TILE_HINTS = {
+    "hub_lgph": "Diese Kachel zeigt das Diagramm, darunter COP und EER. Alle Kennzahlen zeigt die Kachel "
+                "&quot;Kälteanlage Leistungsdaten (log p-h)&quot;.",
+    "hub_lgph_values": "Diese Kachel zeigt die Leistungsdaten: COP groß, EER, darunter q0, w, qc, Carnot, "
+                       "T0/Tc, Überhitzung/Unterkühlung, Druckverhältnis, Heißgas, Flashgas und mit Volumenstrom "
+                       "bzw. Energiezähler Q0/Qc in kW, Massenstrom und P elektrisch (2 Kacheln breit in zwei "
+                       "Spalten). Beim Hinzufügen werden die Einstellungen einer vorhandenen log-p-h-Kachel "
+                       "übernommen - bei Änderungen bitte beide Kacheln gleich einstellen.",
+}
+
+# Start-Felder der log-p-h-Kacheln (Größe 2x2)
+# (= lgph.DEFAULT_ETA_IS / WATER_CP / DEFAULT_ETA_MOTOR; lgph.py nur im HMI-Betrieb laden)
+_LGPH_FIELDS = {"col_span": 2, "row_span": 2, "refrigerant": "", "pressure_mode": "auto", "eta_is": 0.70,
+                "water_flow_m3h": 0, "water_cp": 4.19, "energy_meters": [], "eta_motor": 0.90}
+
 # Vorlagen fürs Menü "+ Kachel hinzufügen": (Typ, Menü-Text, Gruppe, Start-Felder)
 ADD_MENU = [
     ("climate", "Klima (Quelle wählbar)", "Sensoren", {"sensor": "internal"}),
     ("air_quality", "Luftqualitäts-Ampel (Quelle wählbar)", "Sensoren", {"sensor": "internal"}),
+    ("ha_entity", "Home-Assistant-Anzeige", "Home Assistant", {"entity_id": "", "title": ""}),
+    ("ha_switch", "Home-Assistant-Schalter", "Home Assistant", {"entity_id": "", "title": ""}),
     ("line_chart", "Liniendiagramm", "Diagramme", {"sensor": "internal", "metric": "temp_c", "range_s": 3600}),
     ("bar_chart", "Balkendiagramm", "Diagramme", {"sensor": "internal", "metric": "temp_c", "range_s": 3600}),
     ("gauge", "Gauge (Zeigerinstrument)", "Diagramme",
-     {"sensor": "ext1", "metric": "pressure_bar", "decimals": 1, "scale_min": 0, "scale_max": 35,
+     {"sensor": "hubplant", "metric": "hp_bar", "decimals": 1, "scale_min": 0, "scale_max": 35,
       "green_min": 5, "green_max": 25, "low_color": "blue", "high_color": "red"}),
-    ("pressure_diff", "Differenzdruck-Verlauf", "Diagramme", {"source": "ext", "range_s": 3600}),
+    ("pressure_diff", "Differenzdruck-Verlauf (SensorHub)", "Diagramme", {"source": "hub", "range_s": 3600}),
     ("hub_noise", "Lärmpegel", "CM4 SensorHub", {}),
     ("hub_motion", "Erschütterung", "CM4 SensorHub", {}),
     ("hub_cooling", "Kälteanlage", "CM4 SensorHub", {}),
     ("hub_energy", "Energie", "CM4 SensorHub", {}),
     ("hub_system", "Hub-Status", "CM4 SensorHub", {}),
     ("hub_diff", "Differenzdruck (Wert)", "CM4 SensorHub", {}),
-    ("ha_entity", "Home-Assistant-Anzeige", "Home Assistant", {"entity_id": "", "title": ""}),
-    ("ha_switch", "Home-Assistant-Schalter", "Home Assistant", {"entity_id": "", "title": ""}),
+    ("hub_lgph", "log p-h-Diagramm Kälteanlage", "Kälte-Diagramme",
+     _LGPH_FIELDS),
+    ("hub_lgph_values", "Kälteanlage Leistungsdaten (log p-h)", "Kälte-Diagramme",
+     _LGPH_FIELDS),
+    ("hub_hx", "h,x-Diagramm Kühler", "Kälte-Diagramme", {"col_span": 2, "row_span": 2}),
+    ("hub_hx_values", "Kühler Leistungsdaten (h,x)", "Kälte-Diagramme", {"col_span": 2, "row_span": 2}),
 ]
 
 
@@ -1428,6 +1652,8 @@ def _add_menu_html(grid, cfg):
     templates = []
     current = None
     for wtype, label, group, fields in ADD_MENU:
+        if wtype not in edition.WIDGET_TYPES:
+            continue      # gehört zur anderen Betriebsart (edition.py)
         if group != current:
             if current is not None:
                 groups.append('</optgroup>')
@@ -1467,7 +1693,32 @@ def _get_active_dashboard_widgets(cfg):
     return active_profile.get("widgets", [])
 
 
-def _dashboard_page_html(cfg, profile_id=None):
+ORIENTATION_LABELS = {layout_view.LANDSCAPE: "Querformat (1280 x 720)",
+                      layout_view.PORTRAIT: "Hochformat (720 x 1280)"}
+
+
+def _layout_switch_html(profile, profile_id, layout, running):
+    """Umschalter Querformat/Hochformat im Editor + Rasterwahl hochkant."""
+    links = []
+    for key, label in ((layout_view.LANDSCAPE, "Querformat"), (layout_view.PORTRAIT, "Hochformat")):
+        links.append('<a class="layout-tab%s" href="/dashboard?profile=%s&layout=%s">%s%s</a>' % (
+            " active" if key == layout else "", _esc(profile_id or ""), key, label,
+            " (läuft gerade)" if key == running else ""))
+    rows_html = ""
+    if layout == layout_view.PORTRAIT:
+        rows = layout_view.portrait_rows(profile)
+        rows_html = (
+            '<label class="inline-label">Raster hochkant '
+            '<select id="portrait-rows">%s</select></label>'
+            '<span class="hint">neues Raster erscheint nach "Alles speichern"</span>'
+        ) % "".join(_option(r, rows, "2 x %d (%d Kacheln)" % (r, 2 * r)) for r in layout_view.PORTRAIT_ROWS)
+        if not profile.get("portrait_layout"):
+            rows_html += ('<div class="hint">Noch kein eigenes Hochkant-Layout - vorbelegt aus dem Querformat. '
+                          'Mit "Alles speichern" wird es übernommen und ist dann unabhängig vom Querformat.</div>')
+    return '<div class="layout-switch"><div class="layout-tabs">%s</div>%s</div>' % ("".join(links), rows_html)
+
+
+def _dashboard_page_html(cfg, profile_id=None, layout=None):
     profiles = cfg.get("screens", {}).get("dashboards", [])
     active_id = cfg.get("screens", {}).get("active_dashboard_id")
     profile_ids = [p.get("id") for p in profiles]
@@ -1475,7 +1726,13 @@ def _dashboard_page_html(cfg, profile_id=None):
         profile_id = active_id if active_id in profile_ids else (profile_ids[0] if profile_ids else None)
     profile = next((p for p in profiles if p.get("id") == profile_id),
                     {"id": "dashboard1", "name": "Dashboard 1", "grid": {"cols": 4, "rows": 3}, "widgets": []})
-    grid = profile.get("grid", {"cols": 4, "rows": 3})
+    # Welches Layout wird bearbeitet? Standard: die Ausrichtung, mit der das
+    # Gerät läuft; per ?layout=landscape|portrait umschaltbar.
+    running = _running_orientation(cfg)
+    if layout not in (layout_view.LANDSCAPE, layout_view.PORTRAIT):
+        layout = running
+    view = layout_view.effective_profile(profile, layout)
+    grid = view.get("grid", {"cols": 4, "rows": 3})
 
     # Reiter zum Umschalten, WELCHES der (genau 2) Profile gerade
     # bearbeitet wird (Multi-Dashboard-Feature) - das
@@ -1484,9 +1741,9 @@ def _dashboard_page_html(cfg, profile_id=None):
     # auseinanderfallen: man kann "Dashboard 2" bearbeiten, während am
     # Tab5 weiterhin "Dashboard 1" läuft).
     tabs_html = "".join(
-        '<a class="profile-tab%s" href="/dashboard?profile=%s">%s%s</a>' % (
+        '<a class="profile-tab%s" href="/dashboard?profile=%s&layout=%s">%s%s</a>' % (
             " active" if p.get("id") == profile_id else "",
-            _esc(p.get("id")), _esc(p.get("name", p.get("id"))),
+            _esc(p.get("id")), layout, _esc(p.get("name", p.get("id"))),
             " \u2605" if p.get("id") == active_id else "")
         for p in profiles
     )
@@ -1497,10 +1754,17 @@ def _dashboard_page_html(cfg, profile_id=None):
     body = DASHBOARD_BODY.replace("__DASHBOARD_TABS__", tabs_html)
     body = body.replace("__PROFILE_NAME__", _esc(profile.get("name", profile_id)))
     body = body.replace("__ACTIVATE_BUTTON__", activate_button_html)
-    body = body.replace("__DASHBOARD_LAYOUT_ROWS__", _dashboard_layout_rows_html(profile.get("widgets", []), grid, cfg))
+    body = body.replace("__LAYOUT_SWITCH__", _layout_switch_html(profile, profile_id, layout, running))
+    body = body.replace("__DASHBOARD_LAYOUT_ROWS__", _dashboard_layout_rows_html(view.get("widgets", []), grid, cfg))
     body = body.replace("__COLS__", str(grid["cols"]))
     body = body.replace("__ROWS__", str(grid["rows"]))
     body = body.replace("__PROFILE_ID_JSON__", _json_script(profile_id or "dashboard1"))
+    body = body.replace("__LAYOUT_JSON__", _json_script(layout))
+    disp = cfg.get("display", {}) or {}
+    body = body.replace("__DISP_ORIENT_OPTIONS__", "".join(
+        _option(k, layout_view.orientation(cfg), v) for k, v in ORIENTATION_LABELS.items()))
+    body = body.replace("__DISP_FLIP__", "checked" if disp.get("flip") else "")
+    body = body.replace("__PREVIEW_CLASS__", " portrait" if layout == layout_view.PORTRAIT else "")
     body = body.replace("__ADD_MENU__", _add_menu_html(grid, cfg))
     sc = cfg.get("screens", {})
     body = body.replace("__PROFILE_ROTATE__", "checked" if profile.get("rotate", True) else "")
@@ -1524,9 +1788,11 @@ DASHBOARD_BODY = r"""
     __ACTIVATE_BUTTON__
   </div>
 
+  __LAYOUT_SWITCH__
+
   <div class="preview-wrap">
     <div class="preview-title">Vorschau <span class="hint" id="preview-warning"></span></div>
-    <div id="layout-preview" class="layout-preview" style="--cols:__COLS__;--rows:__ROWS__;"></div>
+    <div id="layout-preview" class="layout-preview__PREVIEW_CLASS__" style="--cols:__COLS__;--rows:__ROWS__;"></div>
     <div class="hint">Kachel ziehen = verschieben, Ecke unten rechts ziehen = Größe ändern (wo der
     Kacheltyp das erlaubt), antippen = zu ihren Einstellungen springen. Überlappende Kacheln sind rot.
     Danach "Alles speichern".</div>
@@ -1546,7 +1812,12 @@ DASHBOARD_BODY = r"""
     <button class="secondary" onclick="rebootDevice()">Tab5 neu starten</button>
   </div>
   <details class="widget-library display-settings">
-    <summary>Dashboard-Wechsel am Tab5 (für alle Dashboards)</summary>
+    <summary>Anzeige am Tab5 (für alle Dashboards)</summary>
+    <div class="row">
+      <div><label>Ausrichtung (wirkt nach einem Neustart)</label>
+      <select id="disp-orientation">__DISP_ORIENT_OPTIONS__</select></div>
+    </div>
+    <label class="layout-checkbox"><input type="checkbox" id="disp-flip" __DISP_FLIP__>Bild um 180° drehen (falls es auf dem Kopf steht)</label>
     <label class="layout-checkbox"><input type="checkbox" id="disp-tabs" __DISP_TABS__>Dashboard-Tabs oben in der Statusleiste anzeigen</label>
     <label class="layout-checkbox"><input type="checkbox" id="disp-swipe" __DISP_SWIPE__>Wischen nach links/rechts wechselt das Dashboard</label>
     <div class="row">
@@ -1558,7 +1829,7 @@ DASHBOARD_BODY = r"""
     <div class="hint">Der automatische Wechsel zeigt der Reihe nach alle Dashboards mit Haken bei
     "Beim automatischen Wechsel zeigen" und speichert dabei nichts. Tippen, Wischen oder das
     Burger-Menü pausieren ihn für die eingestellte Zeit.</div>
-    <button type="button" class="secondary" onclick="saveDisplaySettings()">Wechsel-Einstellungen speichern</button>
+    <button type="button" class="secondary" onclick="saveDisplaySettings()">Anzeige-Einstellungen speichern</button>
     <div id="display-status" class="save-status"></div>
   </details>
 
@@ -1568,103 +1839,11 @@ DASHBOARD_BODY = r"""
 </div>
 
 <script>
-window.PAGE_DATA = {cols: __COLS__, rows: __ROWS__, profileId: __PROFILE_ID_JSON__};
+window.PAGE_DATA = {cols: __COLS__, rows: __ROWS__, profileId: __PROFILE_ID_JSON__, layout: __LAYOUT_JSON__};
 </script>
-<script src="/static/dashboard.js?v=18"></script>
+<script src="/static/dashboard.js?v=27"></script>
 
 """
-
-
-# ---------------------------------------------------------------------------
-# System-Seite - WLAN (Status/Verbinden/Access Point) + Theme + Sprache.
-# Ersetzt die frühere eigenständige /wifi-Seite und den früheren Tab5-
-# Settings-Screen (siehe screens/settings.py-Historie - Theme/
-# Sprache werden jetzt hier statt auf dem Tab5-Display selbst eingestellt).
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# Schalter-Seite - Licht/Steckdose je gepairtem Atom-Relais-Board (Phase C -
-# der Nutzer hat inzwischen ZWEI unabhängige physische
-# Boards, je 2 Relais) - Live-Status + zwei getrennte Verbindungs-
-# Einstellungsblöcke. Findet die relay_pair-Kacheln automatisch aus der
-# Dashboard-Konfiguration statt sie hier fest zu verdrahten.
-# ---------------------------------------------------------------------------
-def _switches_page_html(cfg):
-    atom_boards = cfg.get("atom_boards", [])
-    # Bugfix (Multi-Dashboard-Feature, siehe 
-    # _get_active_dashboard_widgets()) - suchte vorher nach der nicht
-    # mehr existierenden Einzel-Dashboard-Struktur, fand dadurch NIE ein
-    # relay_pair-Widget und zeigte deshalb immer die generischen Labels
-    # ("Relais 1"/"Relais 2") statt der vom Nutzer vergebenen.
-    widgets = _get_active_dashboard_widgets(cfg)
-    relay_pairs = sorted((w for w in widgets if w.get("type") == "relay_pair"),
-                          key=lambda w: w.get("board_index", 0))
-
-    rows_html = ""
-    for w in relay_pairs:
-        board_index = w.get("board_index", 0)
-        labels = w.get("labels") or ["Relais 1", "Relais 2"]
-        board_name = _atom_board_name(cfg, board_index)
-        rows_html += '<div class="switch-group-title" data-board-title="%d">%s</div>' % (
-            board_index, _esc(board_name))
-        for i, relay_id in enumerate((1, 2)):
-            label = labels[i] if i < len(labels) else ("Relais %d" % relay_id)
-            rows_html += (
-                '<div class="switch-row" data-board="%d" data-relay="%d">'
-                '<div><div class="name">%s</div><div class="state">lade...</div></div>'
-                '<label class="toggle"><input type="checkbox" onchange="toggleRelay(%d, %d, this)">'
-                '<span class="toggle-slider"></span></label>'
-                '</div>' % (board_index, relay_id, _esc(label), board_index, relay_id)
-            )
-    if not rows_html:
-        rows_html = ('<div class="hint">Keine Atom-Relais-Kacheln im Dashboard konfiguriert - '
-                     'siehe /dashboard, Widget-Typ "Atom-Relais-Paar" aktivieren.</div>')
-
-    board_blocks_html = "".join(_atom_board_block_html(i, b) for i, b in enumerate(atom_boards))
-
-    body = SWITCHES_BODY.replace("__SWITCH_ROWS__", rows_html)
-    body = body.replace("__ATOM_BOARD_BLOCKS__", board_blocks_html)
-    body = body.replace("__ATOM_BOARD_COUNT__", str(len(atom_boards)))
-    return _shell("Schalter", body, "switches")
-
-
-def _atom_board_name(cfg, board_index):
-    """Anzeigename eines Atom-Boards (Nutzerwunsch: im Web-UI umbenennbar,
-    gespeichert in config.json "atom_boards"[i]["name"]) - Fallback auf den
-    bisherigen Standardnamen "Atom-Switch-N"."""
-    boards = cfg.get("atom_boards", []) if cfg else []
-    name = boards[board_index].get("name") if 0 <= board_index < len(boards) else None
-    return (name or "").strip() or ("Atom-Switch-%d" % (board_index + 1))
-
-
-def _atom_board_block_html(board_index, board_cfg):
-    name = (board_cfg.get("name") or "").strip() or ("Atom-Switch-%d" % (board_index + 1))
-    return (
-        '<div class="card">'
-        '<h2 id="atom-title-%d">%s</h2>'
-        '<label>Name (z.B. "Schreibtisch")</label>'
-        '<div class="add-note" style="margin-top:0;">'
-        '<input type="text" class="atom-name" id="atom-name-%d" maxlength="%d" value="%s" '
-        'placeholder="Atom-Switch-%d" style="flex:1;" '
-        'onkeydown="if(event.key===\'Enter\'){renameAtomBoard(%d);}">'
-        '<button onclick="renameAtomBoard(%d)">Umbenennen</button>'
-        '</div>'
-        '<div class="save-status" id="atom-rename-status-%d"></div>'
-        '<label class="layout-checkbox"><input type="checkbox" class="atom-enabled" data-board="%d" %s>Aktiviert</label>'
-        '<label>IP-Adresse / Basis-URL</label>'
-        '<input type="text" class="atom-base-url" data-board="%d" value="%s" placeholder="http://192.168.1.20">'
-        '<button onclick="saveAtomSettings(%d)">Speichern</button>'
-        '<div class="save-status" id="atom-save-status-%d"></div>'
-        '</div>'
-    ) % (
-        board_index, _esc(name),
-        board_index, ATOM_NAME_MAX_LEN, _esc(name), board_index + 1, board_index, board_index, board_index,
-        board_index, "checked" if board_cfg.get("enabled") else "",
-        board_index, _esc(board_cfg.get("base_url", "")), board_index, board_index,
-    )
-
-
-# Maximale Länge des Board-Namens (passt so noch in eine Kachel-Titelzeile).
-ATOM_NAME_MAX_LEN = 24
 
 
 def _notes_page_html(cfg):
@@ -1717,48 +1896,7 @@ NOTES_BODY = """
   <div id="notes-save-status" class="save-status"></div>
 </div>
 
-<script src="/static/notes.js?v=4"></script>
-"""
-
-SWITCHES_BODY = """
-<div class="card">
-  <h2>Schalter</h2>
-  <div id="switch-rows">__SWITCH_ROWS__</div>
-  <div class="hint" style="margin-top:12px;">Zustand wird alle 5s pro Board abgefragt -
-  Änderungen am physischen Taster oder über das Atom-eigene Web-UI erscheinen
-  automatisch, sobald das jeweilige Atom-Board das Tab5 als "partner_ip"
-  eingetragen hat (siehe unten), sonst erst beim nächsten Abruf.</div>
-</div>
-
-__ATOM_BOARD_BLOCKS__
-
-<script>
-window.PAGE_DATA = {atomBoardCount: __ATOM_BOARD_COUNT__};
-// Board umbenennen (eigene Route /atom/rename, damit "Aktiviert"/Adresse
-// dabei NICHT mit überschrieben werden - siehe /atom/save).
-async function renameAtomBoard(idx) {
-  var input = document.getElementById('atom-name-' + idx);
-  var status = document.getElementById('atom-rename-status-' + idx);
-  var name = (input.value || '').trim();
-  status.textContent = 'Speichere...';
-  try {
-    var body = new URLSearchParams({board_index: String(idx), name: name});
-    var r = await fetch('/atom/rename', {method: 'POST', body: body,
-      headers: {'Content-Type': 'application/x-www-form-urlencoded'}});
-    var j = await r.json();
-    if (!j.ok) { status.textContent = 'Fehler: ' + (j.msg || r.status); return; }
-    var shown = j.name;
-    input.value = shown;
-    var h = document.getElementById('atom-title-' + idx);
-    if (h) h.textContent = shown;
-    document.querySelectorAll('[data-board-title="' + idx + '"]').forEach(function (el) { el.textContent = shown; });
-    status.textContent = 'Gespeichert - Tab5 übernimmt den Namen in ca. 1s.';
-  } catch (e) {
-    status.textContent = 'Fehler: ' + e;
-  }
-}
-</script>
-<script src="/static/switches.js?v=4"></script>
+<script src="/static/notes.js?v=5"></script>
 """
 
 
@@ -1771,7 +1909,23 @@ def _system_page_html(cfg):
     body = body.replace("__WEB_AUTH_STATE__",
                         "aktiv" if cfg.get("web_ui", {}).get("auth_hash") else "aus (jeder im Netzwerk hat Zugriff)")
     body = body.replace("__THEME_OPTIONS__", theme_options)
+    import theme
+    presets = dict((k, theme.palette(k)) for k in THEME_LABELS if k != "custom")
+    custom = theme.palette("custom", cfg.get("theme_colors"))
+    raw = cfg.get("theme_colors") if isinstance(cfg.get("theme_colors"), dict) else {}
+    for k in ("fg_dim", "fg_faint"):          # leer gespeichert = "auto" anzeigen
+        if not theme.parse_color(raw.get(k)):
+            custom[k] = ""
+    body = body.replace("__THEME_DATA__", _esc(json.dumps(
+        {"presets": presets, "custom": custom, "roles": [list(r) for r in THEME_ROLE_LABELS]})))
     body = body.replace("__LANG_OPTIONS__", lang_options)
+
+    # Betriebsart umschalten (edition.py) und WLED-Karte nur online
+    body = body.replace("__MODE_CARD__", MODE_CARD)
+    body = body.replace("__MODE_TITLE__", _esc(edition.MODES[edition.NAME]["label"]))
+    body = body.replace("__MODE_OPTIONS__", "".join(
+        _option(m, edition.NAME, edition.MODES[m]["label"]) for m in ("online", "hmi")))
+    body = body.replace("__WLED_CARD__", WLED_CARD if edition.IS_ONLINE else "")
 
     # WLED-Lichtsteuerung (Nutzerwunsch) - bis zu 4 Geräte, feste Anzahl
     # Formularfelder wie bei den externen Sensor-Quellen auf /sensors.
@@ -1784,7 +1938,62 @@ def _system_page_html(cfg):
     return _shell("System", body, "system")
 
 
+# Betriebsart-Karte (edition.py) ganz oben auf /system
+MODE_CARD = """<div class="card">
+  <h2>Betriebsart</h2>
+  <div class="hint">Das Tab5 läuft entweder als <b>Online-Dashboard</b> (News, Kalender, Krypto, Warnungen,
+  Home Assistant, LED-Lichter, Notizen, Extern 1/2 ...) oder als <b>HMI / Messwerte</b> (CM4 SensorHub mit
+  log-p-h- und h,x-Diagramm, Kälteanlage, Energie, Diagramme und Gauges, Erschütterung). Geladen wird nur
+  der Teil der aktiven Betriebsart. Jede Betriebsart behält ihre eigenen Dashboards; gemeinsame
+  Einstellungen (WLAN, Display, Farben, Atom-Schalter ...) gelten für beide.</div>
+  <div class="row">
+    <div><label>Aktiv: __MODE_TITLE__</label><select id="mode-select">__MODE_OPTIONS__</select></div>
+  </div>
+  <button onclick="saveMode()">Umschalten und neu starten</button>
+  <div id="mode-save-status" class="save-status"></div>
+</div>
+"""
+
+# WLED-Geräte (nur Betriebsart "online")
+WLED_CARD = """<div class="card">
+  <h2>WLED-Lichtsteuerung (bis zu 4 Geräte, alle synchron)</h2>
+  <div class="hint">Für das "WLED-Lichtsteuerung"-Dashboard-Widget (Farbrad +
+  Helligkeit + Ein/Aus) - trage die Basis-Adresse jedes WLED-ESP32 ein (z.B.
+  "http://192.168.1.40", NICHT den vollen Pfad). Das Widget schickt jeden
+  Befehl an ALLE hier aktivierten Geräte gleichzeitig. WICHTIG: wirkt erst
+  nach einem Neustart des Geräts (Button oben auf dieser Seite) - diese
+  Liste wird nur beim Boot eingelesen.</div>
+  <div class="row">
+    <div>
+      <label>WLED 1 - Adresse (z.B. http://192.168.1.40)</label>
+      <input type="text" id="wled1-base-url" value="__WLED1_BASE_URL__" placeholder="http://192.168.1.40">
+      <label class="layout-checkbox"><input type="checkbox" id="wled1-enabled" __WLED1_ENABLED_CHECKED__>Aktiviert</label>
+    </div>
+    <div>
+      <label>WLED 2 - Adresse (z.B. http://192.168.1.41)</label>
+      <input type="text" id="wled2-base-url" value="__WLED2_BASE_URL__" placeholder="http://192.168.1.41">
+      <label class="layout-checkbox"><input type="checkbox" id="wled2-enabled" __WLED2_ENABLED_CHECKED__>Aktiviert</label>
+    </div>
+    <div>
+      <label>WLED 3 - Adresse (z.B. http://192.168.1.42)</label>
+      <input type="text" id="wled3-base-url" value="__WLED3_BASE_URL__" placeholder="http://192.168.1.42">
+      <label class="layout-checkbox"><input type="checkbox" id="wled3-enabled" __WLED3_ENABLED_CHECKED__>Aktiviert</label>
+    </div>
+    <div>
+      <label>WLED 4 - Adresse (z.B. http://192.168.1.43)</label>
+      <input type="text" id="wled4-base-url" value="__WLED4_BASE_URL__" placeholder="http://192.168.1.43">
+      <label class="layout-checkbox"><input type="checkbox" id="wled4-enabled" __WLED4_ENABLED_CHECKED__>Aktiviert</label>
+    </div>
+  </div>
+  <button onclick="saveWledDevices()">Speichern</button>
+  <div id="wled-save-status" class="save-status"></div>
+</div>
+
+"""
+
+
 SYSTEM_BODY = """
+__MODE_CARD__
 <div class="card">
   <h2>Speicher</h2>
   <div id="mem-status">lade...</div>
@@ -1815,16 +2024,16 @@ SYSTEM_BODY = """
       // Status immer als Pill mit Symbol + Text (Farbe nie allein).
       var kind = d.verdict === 'entspannt' ? 'ok' : (d.verdict === 'ueberlastet' ? 'bad' : 'warn');
       var icon = kind === 'ok' ? '\\u2713' : '!';
-      var label = d.verdict === 'ueberlastet' ? 'überlastet' : d.verdict;
+      var label = t(d.verdict === 'ueberlastet' ? 'überlastet' : d.verdict);
       el.innerHTML = '<span class="pill ' + kind + '"><i>' + icon + '</i>' + escHtml(label) + '</span>' +
         '<div style="margin-top:10px;">' +
-        '<div class="kv"><span>Verzögerung</span><span>Ø ' + d.lag_avg_ms + ' ms, max. ' + d.lag_max_ms + ' ms</span></div>' +
-        '<div class="kv"><span>Stockungen</span><span>' + d.slow_ticks + '× über 100 ms, ' + d.very_slow_ticks + '× über 500 ms</span></div>' +
-        '<div class="kv"><span>Freier Speicher</span><span>' + fmtKb(d.mem_free) + ' (Minimum ' + fmtKb(d.mem_free_min) + ')</span></div>' +
+        '<div class="kv"><span>Verzögerung</span><span>' + t('Ø {a} ms, max. {m} ms', {a: d.lag_avg_ms, m: d.lag_max_ms}) + '</span></div>' +
+        '<div class="kv"><span>Stockungen</span><span>' + t('{a}× über 100 ms, {b}× über 500 ms', {a: d.slow_ticks, b: d.very_slow_ticks}) + '</span></div>' +
+        '<div class="kv"><span>Freier Speicher</span><span>' + fmtKb(d.mem_free) + ' (' + t('Minimum') + ' ' + fmtKb(d.mem_free_min) + ')</span></div>' +
         '</div>' +
-        (d.top && d.top.length ? '<h3>Größte Rechenzeit (letzte 60 s)</h3>' + d.top.map(function (t) {
-          return '<div class="kv"><span>' + escHtml(t.name) + '</span><span>' + t.n + '×, gesamt ' +
-            t.total_ms + ' ms, max. ' + t.max_ms + ' ms</span></div>';
+        (d.top && d.top.length ? '<h3>Größte Rechenzeit (letzte 60 s)</h3>' + d.top.map(function (x) {
+          return '<div class="kv"><span>' + escHtml(t(x.name)) + '</span><span>' +
+            t('{n}×, gesamt {s} ms, max. {m} ms', {n: x.n, s: x.total_ms, m: x.max_ms}) + '</span></div>';
         }).join('') : '');
     } catch (e) {}
   }
@@ -1954,12 +2163,12 @@ SYSTEM_BODY = """
       var lanColor = l.state === 'verbunden' ? 'var(--good)' : (l.state === 'fehler' ? 'var(--critical)' : 'var(--warning)');
       $('net-status').innerHTML =
         '<b>WLAN:</b> ' + esc(w.ip) + ' / ' + esc(w.netmask) + ', Gateway ' + esc(w.gateway) +
-        ', DNS ' + esc(w.dns) + ' (' + ((d.wlan.config || {}).ip_mode === 'static' ? 'statisch' : 'DHCP') + ')<br>' +
-        '<b>LAN:</b> <span style="color:' + lanColor + '">' + esc(l.state) + '</span>' +
+        ', DNS ' + esc(w.dns) + ' (' + ((d.wlan.config || {}).ip_mode === 'static' ? t('statisch') : 'DHCP') + ')<br>' +
+        '<b>LAN:</b> <span style="color:' + lanColor + '">' + esc(t(l.state)) + '</span>' +
         (l.ip ? ', ' + esc(l.ip) : '') + (l.msg ? '<br><small>' + esc(l.msg) + '</small>' : '');
       var ap = (d.sensor_ap || {}).current || {};
       $('net-status').innerHTML += '<br><b>Access Point:</b> ' + (ap.active ? esc(ap.ssid) + ', ' + esc(ap.ip) +
-        ', ' + esc(ap.stations) + ' Gerät(e)' : 'aus');
+        ', ' + t('{n} Gerät(e)', {n: esc(ap.stations)}) : t('aus'));
       if (!filled) {
         filled = true;
         fill('wlan', d.wlan.config || {});
@@ -1998,10 +2207,10 @@ SYSTEM_BODY = """
       var d = await r.json();
       st.textContent = d.msg || (d.ok ? 'Gespeichert.' : 'Fehler.');
       st.style.color = d.ok ? '' : 'var(--critical)';
-    } catch (e) { st.textContent = 'Fehler: ' + e; }
+    } catch (e) { st.textContent = t('Fehler: {e}', {e: e}); }
   };
   window.netReboot = function () {
-    if (!confirm('Tab5 jetzt neu starten?')) { return; }
+    if (!confirm(t('Tab5 jetzt neu starten?'))) { return; }
     fetch('/system/reboot', {method: 'POST'}).catch(function () {});
     $('net-save-status').textContent = 'Neustart läuft - Seite in ca. 30 s neu laden (ggf. unter der neuen IP).';
   };
@@ -2035,45 +2244,14 @@ SYSTEM_BODY = """
   <div id="web-password-status" class="save-status"></div>
 </div>
 
-<div class="card">
-  <h2>WLED-Lichtsteuerung (bis zu 4 Geräte, alle synchron)</h2>
-  <div class="hint">Für das "WLED-Lichtsteuerung"-Dashboard-Widget (Farbrad +
-  Helligkeit + Ein/Aus) - trage die Basis-Adresse jedes WLED-ESP32 ein (z.B.
-  "http://192.168.1.40", NICHT den vollen Pfad). Das Widget schickt jeden
-  Befehl an ALLE hier aktivierten Geräte gleichzeitig. WICHTIG: wirkt erst
-  nach einem Neustart des Geräts (Button oben auf dieser Seite) - diese
-  Liste wird nur beim Boot eingelesen.</div>
-  <div class="row">
-    <div>
-      <label>WLED 1 - Adresse (z.B. http://192.168.1.40)</label>
-      <input type="text" id="wled1-base-url" value="__WLED1_BASE_URL__" placeholder="http://192.168.1.40">
-      <label class="layout-checkbox"><input type="checkbox" id="wled1-enabled" __WLED1_ENABLED_CHECKED__>Aktiviert</label>
-    </div>
-    <div>
-      <label>WLED 2 - Adresse (z.B. http://192.168.1.41)</label>
-      <input type="text" id="wled2-base-url" value="__WLED2_BASE_URL__" placeholder="http://192.168.1.41">
-      <label class="layout-checkbox"><input type="checkbox" id="wled2-enabled" __WLED2_ENABLED_CHECKED__>Aktiviert</label>
-    </div>
-    <div>
-      <label>WLED 3 - Adresse (z.B. http://192.168.1.42)</label>
-      <input type="text" id="wled3-base-url" value="__WLED3_BASE_URL__" placeholder="http://192.168.1.42">
-      <label class="layout-checkbox"><input type="checkbox" id="wled3-enabled" __WLED3_ENABLED_CHECKED__>Aktiviert</label>
-    </div>
-    <div>
-      <label>WLED 4 - Adresse (z.B. http://192.168.1.43)</label>
-      <input type="text" id="wled4-base-url" value="__WLED4_BASE_URL__" placeholder="http://192.168.1.43">
-      <label class="layout-checkbox"><input type="checkbox" id="wled4-enabled" __WLED4_ENABLED_CHECKED__>Aktiviert</label>
-    </div>
-  </div>
-  <button onclick="saveWledDevices()">Speichern</button>
-  <div id="wled-save-status" class="save-status"></div>
-</div>
-
-<div class="card">
+__WLED_CARD__<div class="card">
   <h2>Darstellung</h2>
-  <label>Theme</label>
-  <select id="theme-select">__THEME_OPTIONS__</select>
-  <label>Sprache</label>
+  <label>Farbschema des Tab5</label>
+  <select id="theme-select" onchange="themePreset()">__THEME_OPTIONS__</select>
+  <div class="themegrid" id="theme-grid" data-theme="__THEME_DATA__"></div>
+  <div class="hint">Gilt für alle Dashboards. „auto“ mischt die gedimmten Texte aus Hintergrund und Text.
+  Eine geänderte Farbe schaltet auf „Eigene Farben“. Sensorfarben der Diagramme und das Wetter-Symbol bleiben.</div>
+  <label>Sprache des Tab5-Bildschirms (die Web-UI stellt jeder Browser im Menü ein)</label>
   <select id="lang-select">__LANG_OPTIONS__</select>
   <div class="hint">Baut das Dashboard automatisch innerhalb ca. 1 Sekunde neu
   auf (Live-Reload, kein Neustart nötig). Klappt der Neuaufbau ausnahmsweise
@@ -2082,5 +2260,161 @@ SYSTEM_BODY = """
   <div id="system-save-status" class="save-status"></div>
 </div>
 
-<script src="/static/system.js?v=5"></script>
+<script src="/static/system.js?v=10"></script>
+"""
+
+
+# ---------------------------------------------------------------------------
+# Schalter-Seite - Licht/Steckdose je gepairtem Atom-Relais-Board (Phase C -
+# der Nutzer hat inzwischen ZWEI unabhängige physische
+# Boards, je 2 Relais) - Live-Status + zwei getrennte Verbindungs-
+# Einstellungsblöcke. Findet die relay_pair-Kacheln automatisch aus der
+# Dashboard-Konfiguration statt sie hier fest zu verdrahten.
+# ---------------------------------------------------------------------------
+def _switches_page_html(cfg):
+    atom_boards = cfg.get("atom_boards", [])
+    # Bugfix (Multi-Dashboard-Feature, siehe 
+    # _get_active_dashboard_widgets()) - suchte vorher nach der nicht
+    # mehr existierenden Einzel-Dashboard-Struktur, fand dadurch NIE ein
+    # relay_pair-Widget und zeigte deshalb immer die generischen Labels
+    # ("Relais 1"/"Relais 2") statt der vom Nutzer vergebenen.
+    widgets = _get_active_dashboard_widgets(cfg)
+    relay_pairs = sorted((w for w in widgets if w.get("type") == "relay_pair"),
+                          key=lambda w: w.get("board_index", 0))
+
+    rows_html = ""
+    for w in relay_pairs:
+        board_index = w.get("board_index", 0)
+        labels = w.get("labels") or ["Relais 1", "Relais 2"]
+        board_name = _atom_board_name(cfg, board_index)
+        rows_html += '<div class="switch-group-title" data-board-title="%d">%s</div>' % (
+            board_index, _esc(board_name))
+        for i, relay_id in enumerate((1, 2)):
+            label = labels[i] if i < len(labels) else ("Relais %d" % relay_id)
+            rows_html += (
+                '<div class="switch-row" data-board="%d" data-relay="%d">'
+                '<div><div class="name">%s</div><div class="state">lade...</div></div>'
+                '<label class="toggle"><input type="checkbox" onchange="toggleRelay(%d, %d, this)">'
+                '<span class="toggle-slider"></span></label>'
+                '</div>' % (board_index, relay_id, _esc(label), board_index, relay_id)
+            )
+    if not rows_html:
+        rows_html = ('<div class="hint">Keine Atom-Relais-Kacheln im Dashboard konfiguriert - '
+                     'siehe /dashboard, Widget-Typ "Atom-Relais-Paar" aktivieren.</div>')
+
+    board_blocks_html = "".join(_atom_board_block_html(i, b) for i, b in enumerate(atom_boards))
+
+    body = SWITCHES_BODY.replace("__SWITCH_ROWS__", rows_html)
+    body = body.replace("__ATOM_BOARD_BLOCKS__", board_blocks_html)
+    body = body.replace("__ATOM_BOARD_COUNT__", str(len(atom_boards)))
+    return _shell("Schalter", body, "switches")
+
+
+def _atom_board_name(cfg, board_index):
+    """Anzeigename eines Atom-Boards (Nutzerwunsch: im Web-UI umbenennbar,
+    gespeichert in config.json "atom_boards"[i]["name"]) - Fallback auf den
+    bisherigen Standardnamen "Atom-Switch-N"."""
+    boards = cfg.get("atom_boards", []) if cfg else []
+    name = boards[board_index].get("name") if 0 <= board_index < len(boards) else None
+    return (name or "").strip() or ("Atom-Switch-%d" % (board_index + 1))
+
+
+def _atom_board_block_html(board_index, board_cfg):
+    name = (board_cfg.get("name") or "").strip() or ("Atom-Switch-%d" % (board_index + 1))
+    return (
+        '<div class="card">'
+        '<h2 id="atom-title-%d">%s</h2>'
+        '<label>Name (z.B. "Schreibtisch")</label>'
+        '<div class="add-note" style="margin-top:0;">'
+        '<input type="text" class="atom-name" id="atom-name-%d" maxlength="%d" value="%s" '
+        'placeholder="Atom-Switch-%d" style="flex:1;" '
+        'onkeydown="if(event.key===\'Enter\'){renameAtomBoard(%d);}">'
+        '<button onclick="renameAtomBoard(%d)">Umbenennen</button>'
+        '</div>'
+        '<div class="save-status" id="atom-rename-status-%d"></div>'
+        '<label class="layout-checkbox"><input type="checkbox" class="atom-enabled" data-board="%d" %s>Aktiviert</label>'
+        '<label>IP-Adresse / Basis-URL</label>'
+        '<input type="text" class="atom-base-url" data-board="%d" value="%s" placeholder="http://192.168.1.20">'
+        '<button onclick="saveAtomSettings(%d)">Speichern</button>'
+        '<div class="save-status" id="atom-save-status-%d"></div>'
+        '</div>'
+    ) % (
+        board_index, _esc(name),
+        board_index, ATOM_NAME_MAX_LEN, _esc(name), board_index + 1, board_index, board_index, board_index,
+        board_index, "checked" if board_cfg.get("enabled") else "",
+        board_index, _esc(board_cfg.get("base_url", "")), board_index, board_index,
+    )
+
+
+# Maximale Länge des Board-Namens (passt so noch in eine Kachel-Titelzeile).
+ATOM_NAME_MAX_LEN = 24
+
+
+SWITCHES_BODY = """
+<div class="card">
+  <h2>Schalter</h2>
+  <div id="switch-rows">__SWITCH_ROWS__</div>
+  <div class="hint" style="margin-top:12px;">Zustand wird alle 5s pro Board abgefragt -
+  Änderungen am physischen Taster oder über das Atom-eigene Web-UI erscheinen
+  automatisch, sobald das jeweilige Atom-Board das Tab5 als "partner_ip"
+  eingetragen hat (siehe unten), sonst erst beim nächsten Abruf.</div>
+</div>
+
+__ATOM_BOARD_BLOCKS__
+
+<script>
+window.PAGE_DATA = {atomBoardCount: __ATOM_BOARD_COUNT__};
+// Board umbenennen (eigene Route /atom/rename, damit "Aktiviert"/Adresse
+// dabei NICHT mit überschrieben werden - siehe /atom/save).
+async function renameAtomBoard(idx) {
+  var input = document.getElementById('atom-name-' + idx);
+  var status = document.getElementById('atom-rename-status-' + idx);
+  var name = (input.value || '').trim();
+  status.textContent = 'Speichere...';
+  try {
+    var body = new URLSearchParams({board_index: String(idx), name: name});
+    var r = await fetch('/atom/rename', {method: 'POST', body: body,
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'}});
+    var j = await r.json();
+    if (!j.ok) { status.textContent = t('Fehler: {e}', {e: j.msg || r.status}); return; }
+    var shown = j.name;
+    input.value = shown;
+    var h = document.getElementById('atom-title-' + idx);
+    if (h) h.textContent = shown;
+    document.querySelectorAll('[data-board-title="' + idx + '"]').forEach(function (el) { el.textContent = shown; });
+    status.textContent = 'Gespeichert - Tab5 übernimmt den Namen in ca. 1s.';
+  } catch (e) {
+    status.textContent = t('Fehler: {e}', {e: e});
+  }
+}
+</script>
+<script src="/static/switches.js?v=4"></script>
+"""
+
+
+# ---------------------------------------------------------------------------
+# Kälte-Seite: großes log-p-h-Diagramm der Kälteanlage (Daten aus /api/lgph,
+# gezeichnet als SVG in static/kaelte.js) mit allen Kennzahlen.
+# ---------------------------------------------------------------------------
+def _kaelte_page_html(cfg):
+    return _shell("Tab5 - Kälteanlage", KAELTE_BODY, "kaelte")
+
+
+KAELTE_BODY = """
+<div class="card">
+  <h2>Kälteanlage im log p-h-Diagramm <span class="hint" id="lgph-ref"></span></h2>
+  <div id="lgph-msg" class="hint"></div>
+  <div class="lgph-wrap">
+    <div class="lgph-chart"><svg id="lgph-svg" viewBox="0 0 900 560" role="img" aria-label="log p-h-Diagramm"></svg></div>
+    <div class="lgph-values" id="lgph-values">lade...</div>
+  </div>
+  <div class="hint">Druck logarithmisch (bar absolut), Enthalpie in kJ/kg (Bezug IIR: 200 kJ/kg bei 0 °C
+  siedend). 1 Verdichter-Eintritt (Sauggas), 2 Verdichter-Austritt (aus Isentrope und Wirkungsgrad geschätzt,
+  gestrichelt die ideale Isentrope), 3 Flüssigkeit vor dem Ventil, 4 nach dem Ventil. Graue Linien: Isothermen.
+  Einstellungen (Kältemittel, Wirkungsgrad, Wasser-Volumenstrom) an der Kachel "log p-h-Diagramm" im
+  <a href="/dashboard">Dashboard-Editor</a>; ohne Kachel gelten die Standardwerte. Aktualisiert alle 5 s.</div>
+  <h3 class="sub-head">Zustandspunkte</h3>
+  <table class="ext-table" id="lgph-points"><thead><tr><th>Punkt</th><th>p (bar abs.)</th><th>t (°C)</th><th>h (kJ/kg)</th></tr></thead><tbody></tbody></table>
+</div>
+<script src="/static/kaelte.js?v=4"></script>
 """

@@ -3,6 +3,7 @@
 import unittest
 
 import _helpers  # noqa: F401  (Pfade/Ersatzmodule)
+_helpers.require_mode("hmi")
 from _helpers import sample, sample_with_plant, reset_hub
 import cm4_hub
 

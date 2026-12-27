@@ -1,6 +1,12 @@
 """
-Lädt/speichert config.json auf dem Flash. Enthält WLAN, Magic-Mirror-
-Server-Adresse, Home-Assistant-Zugang und Room-Sensor-Einstellungen.
+Lädt/speichert config.json auf dem Flash. Enthält WLAN, Dashboards, Online-
+Dienste (Home Assistant, WLED, Extern 1/2), SensorHub-, Atom- und Sensor-
+Einstellungen - für beide Betriebsarten (edition.py: "online" / "hmi").
+
+Betriebsart: "mode" in config.json. cfg["screens"] sind immer die
+Dashboards der AKTIVEN Betriebsart; die der anderen liegen unverändert in
+cfg["parked_screens"][<mode>] und kommen beim Zurückwechseln wieder
+(siehe switch_mode()).
 
 Fehlende Keys werden immer rekursiv mit DEFAULTS aufgefüllt, damit eine
 config.json aus einer älteren Version nicht plötzlich Felder vermissen
@@ -22,6 +28,8 @@ try:
 except ImportError:
     import os as _os
 
+import edition
+
 CONFIG_PATH = "/flash/config.json"
 # Sicheres Schreiben (siehe save()): erst in .tmp, dann atomar umbenennen;
 # die jeweils vorherige Fassung bleibt als .bak erhalten (siehe load()).
@@ -40,7 +48,7 @@ CONFIG_BAK_SUFFIX = ".bak"
 # dieselben Dict-/Listen-Objekte TEILEN und eine spätere Änderung an
 # Profil 1 könnte sich unbeabsichtigt auf Profil 2 auswirken.
 # ---------------------------------------------------------------------------
-_DEFAULT_DASHBOARD_WIDGETS = [
+_DEFAULT_WIDGETS_ONLINE = [
     # --- Aktiv (12, passen ins 4x3-Raster) ---
     {"id": "clock", "type": "clock", "position": "r1-c1", "enabled": True,
      "format24h": True, "show_seconds": True, "show_date": True},
@@ -49,7 +57,7 @@ _DEFAULT_DASHBOARD_WIDGETS = [
     {"id": "weather", "type": "weather", "position": "r1-c4", "enabled": True,
      "location": "Hamburg", "latitude": 53.5511, "longitude": 9.9937, "units": "celsius"},
     {"id": "news", "type": "news", "position": "r2-c1", "enabled": True,
-     "rotation_s": 8, "max_items": 5,
+     "rotation_s": 12, "max_items": 5, "show_text": True,
      "sources": [
          {"name": "Tagesschau", "feedUrl": "https://www.tagesschau.de/xml/rss2/"},
          {"name": "Spiegel", "feedUrl": "https://www.spiegel.de/schlagzeilen/index.rss"},
@@ -60,22 +68,20 @@ _DEFAULT_DASHBOARD_WIDGETS = [
     {"id": "quote", "type": "quote", "position": "r2-c3", "enabled": True},
     {"id": "env_sensor", "type": "env_sensor_mirror", "position": "r2-c4", "enabled": True},
     # Klima/Luftqualität: Quelle im Feld "sensor" ("internal" = Tab5-BME688,
-    # "ext1".."ext5", "hub1".."hub9", bei Klima auch "url") - weitere
+    # "ext1"/"ext2", bei Klima auch "url") - weitere
     # Kacheln mit anderer Quelle über "+ Kachel hinzufügen" im Editor.
     {"id": "climate", "type": "climate", "position": "r3-c1", "enabled": True, "sensor": "internal"},
     {"id": "air_quality", "type": "air_quality", "position": "r3-c2", "enabled": True, "sensor": "internal"},
-    {"id": "atom1_switches", "type": "relay_pair", "position": "r3-c3",
-     "board_index": 0, "labels": ["Licht", "Steckdose"], "enabled": True},
-    {"id": "atom2_switches", "type": "relay_pair", "position": "r3-c4",
-     "board_index": 1, "labels": ["Licht", "Steckdose"], "enabled": True},
+    {"id": "warnings", "type": "warnings", "position": "r3-c3", "enabled": True,
+     "ars": ""},  # Amtlicher Regionalschlüssel - Suche unter warnung.bund.de
+    {"id": "defcon", "type": "defcon", "position": "r3-c4", "enabled": True,
+     "rotation_s": 15},
     {"id": "acoustic", "type": "acoustic", "position": "r1-c2", "enabled": True},
     # --- Im Katalog, aber standardmäßig AUS (passen nicht mehr
     # ins 4x3-Raster) - über das Web-UI (/dashboard) aktivierbar,
     # z.B. anstelle eines der obigen zwölf ---
     {"id": "stocks", "type": "stocks", "position": "r1-c1", "enabled": False,
      "symbols": ["AAPL", "SAP.DE"]},
-    {"id": "warnings", "type": "warnings", "position": "r1-c1", "enabled": False,
-     "ars": ""},  # Amtlicher Regionalschlüssel - Suche unter warnung.bund.de
     {"id": "server_status", "type": "server_status", "position": "r1-c1", "enabled": False,
      # Eigene IP/eigener An-Aus-Schalter, genau wie beim Computer-Status-
      # Widget (base_url) - vorher lief dieses Widget über die globale,
@@ -94,19 +100,6 @@ _DEFAULT_DASHBOARD_WIDGETS = [
     {"id": "equalizer", "type": "equalizer", "position": "r1-c1", "enabled": False},
     {"id": "pc_status", "type": "pc_status", "position": "r1-c1", "enabled": False,
      "base_url": "http://192.168.1.100:80"},
-    {"id": "acceleration", "type": "acceleration", "position": "r1-c1", "enabled": False,
-     "sta_tau_s": 0.5, "lta_tau_s": 30.0, "trigger_ratio": 3.0,
-     # Alarm-Ton bei Auslösung (steigende Flanke), siehe
-     # main.py::_play_alarm() - 1:1 nach dem Core2-Referenz-
-     # projekt (config_store.py "quake"), nur mit M5.Speaker.tone()
-     # statt eines eigenen Vibrationsmotors (den hat die Tab5 nicht).
-     "alarm_beep": True,
-     "alarm_tone1_hz": 1800,
-     "alarm_tone2_hz": 1200,
-     "alarm_beep_ms": 150,
-     "alarm_gap_ms": 100,
-     "alarm_repeats": 3,
-     "alarm_volume_percent": 80},
     {"id": "temp", "type": "ha_entity", "position": "r1-c1", "enabled": False,
      "entity_id": "sensor.wohnzimmer_temperatur", "title": "TEMPERATUR"},
     {"id": "co2", "type": "ha_entity", "position": "r1-c1", "enabled": False,
@@ -114,8 +107,6 @@ _DEFAULT_DASHBOARD_WIDGETS = [
     {"id": "elbe_pegel", "type": "elbe_pegel", "position": "r1-c1", "enabled": False,
      "station_name": "ST. PAULI"},
     {"id": "ews", "type": "ews", "position": "r1-c1", "enabled": False},
-    {"id": "defcon", "type": "defcon", "position": "r1-c1", "enabled": False,
-     "rotation_s": 15},
     {"id": "compliments", "type": "compliments", "position": "r1-c1", "enabled": False,
      "rotation_s": 10,
      "items": ["Du machst das großartig.", "Heute wird ein guter Tag."]},
@@ -126,9 +117,15 @@ _DEFAULT_DASHBOARD_WIDGETS = [
     # Feste Katalog-Einträge: ein Typ taucht im Editor als (zunächst
     # deaktivierte) Zeile auf, weil er hier steht (_migrate_widget_fields()
     # zieht fehlende Einträge bei jedem config.load() nach). Beliebig oft
-    # verwendbare Typen (Diagramme, Klima/Luftqualität mit anderer Quelle,
-    # SensorHub-Kacheln, HA) kommen stattdessen über "+ Kachel hinzufügen".
+    # verwendbare Typen (Klima/Luftqualität mit anderer Quelle, HA) kommen
+    # stattdessen über "+ Kachel hinzufügen".
     {"id": "wled_light", "type": "wled_light", "position": "r1-c1", "enabled": False},
+    # Atom-Schalter: je ein Kachel pro M5Stack-Atom-Relais-Board (2 Relais,
+    # Verbindung unter /switches, "board_index" -> config "atom_boards")
+    {"id": "atom1_switches", "type": "relay_pair", "position": "r1-c1",
+     "board_index": 0, "labels": ["Licht", "Steckdose"], "enabled": False},
+    {"id": "atom2_switches", "type": "relay_pair", "position": "r1-c1",
+     "board_index": 1, "labels": ["Licht", "Steckdose"], "enabled": False},
     # Lärmpegel (Nutzerwunsch, Noise-Level-Anzeige aus dem Core2-Projekt) -
     # aktualisiert sich sekündlich, solange das Widget auf dem aktiven
     # Dashboard ist (siehe main.py::noise_level_task()).
@@ -142,8 +139,90 @@ _DEFAULT_DASHBOARD_WIDGETS = [
 ]
 
 
-def _clone_default_dashboard_widgets():
-    return json.loads(json.dumps(_DEFAULT_DASHBOARD_WIDGETS))
+_DEFAULT_WIDGETS_HMI = [
+    # --- Aktiv (12, passen ins 4x3-Raster) ---
+    {"id": "clock", "type": "clock", "position": "r1-c1", "enabled": True,
+     "format24h": True, "show_seconds": True, "show_date": True},
+    {"id": "weather", "type": "weather", "position": "r1-c2", "enabled": True,
+     "location": "Hamburg", "latitude": 53.5511, "longitude": 9.9937, "units": "celsius"},
+    # Klima/Luftqualität: Quelle im Feld "sensor" ("internal" = Tab5-BME688,
+    # "hub1".."hub9" = Sensor-Slot des CM4 SensorHubs) - weitere Kacheln
+    # (auch Diagramme, Gauges, SensorHub-Kacheln) über "+ Kachel hinzufügen".
+    {"id": "climate", "type": "climate", "position": "r1-c3", "enabled": True, "sensor": "internal"},
+    {"id": "air_quality", "type": "air_quality", "position": "r1-c4", "enabled": True, "sensor": "internal"},
+    {"id": "acoustic", "type": "acoustic", "position": "r2-c1", "enabled": True},
+    {"id": "acceleration", "type": "acceleration", "position": "r2-c2", "enabled": True,
+     "sta_tau_s": 0.5, "lta_tau_s": 30.0, "trigger_ratio": 3.0,
+     # Alarm-Ton bei Auslösung (steigende Flanke), siehe
+     # main.py::_play_alarm() - nach dem Core2-Referenzprojekt
+     # (config_store.py "quake"), über M5.Speaker.tone().
+     "alarm_beep": True,
+     "alarm_tone1_hz": 1800,
+     "alarm_tone2_hz": 1200,
+     "alarm_beep_ms": 150,
+     "alarm_gap_ms": 100,
+     "alarm_repeats": 3,
+     "alarm_volume_percent": 80},
+    {"id": "atom1_switches", "type": "relay_pair", "position": "r2-c3",
+     "board_index": 0, "labels": ["Licht", "Steckdose"], "enabled": True},
+    {"id": "atom2_switches", "type": "relay_pair", "position": "r2-c4",
+     "board_index": 1, "labels": ["Licht", "Steckdose"], "enabled": True},
+    # Lärmpegel (aktualisiert sich sekündlich, solange das Widget auf dem
+    # aktiven Dashboard ist, siehe main.py::noise_level_task()).
+    {"id": "noise_level", "type": "noise_level", "position": "r3-c1", "enabled": True, "col_span": 2},
+    {"id": "env_sensor", "type": "env_sensor_mirror", "position": "r3-c3", "enabled": True},
+    # KI-Ampel (dc-monitor/room-monitor, GET <base_url>/api/widget)
+    {"id": "dc_monitor_light", "type": "dc_monitor_light", "position": "r3-c4", "enabled": True,
+     "base_url": "http://192.168.1.10:5036"},
+    # --- Im Katalog, aber standardmäßig AUS ---
+    {"id": "equalizer", "type": "equalizer", "position": "r1-c1", "enabled": False},
+    {"id": "logo", "type": "logo", "position": "r1-c1", "enabled": False,
+     "file": "logo1.bin", "col_span": 1},
+    # KI-Widget mit Text (Status + KI-Kurzfassung)
+    {"id": "dc_monitor", "type": "dc_monitor", "position": "r1-c1", "enabled": False,
+     "base_url": "http://192.168.1.10:5036", "col_span": 2, "row_span": 2},
+    # Beliebig oft verwendbare Typen (Klima/Luftqualität mit anderer Quelle,
+    # Diagramme, Gauges, SensorHub-Kacheln) kommen über "+ Kachel hinzufügen".
+]
+
+
+# Standardbelegung der Dashboards je Betriebsart (siehe edition.py)
+_DEFAULT_WIDGETS = {"online": _DEFAULT_WIDGETS_ONLINE, "hmi": _DEFAULT_WIDGETS_HMI}
+_DEFAULT_DASHBOARD_WIDGETS = _DEFAULT_WIDGETS.get(edition.NAME, _DEFAULT_WIDGETS_HMI)
+
+
+def _clone_default_dashboard_widgets(mode=None):
+    return json.loads(json.dumps(_DEFAULT_WIDGETS.get(mode, _DEFAULT_DASHBOARD_WIDGETS) if mode
+                                 else _DEFAULT_DASHBOARD_WIDGETS))
+
+
+# Höchstzahl der Dashboards (beide Betriebsarten). Früher hatte hmi
+# zusätzlich die festen Seiten "Kaelteanlage" (log p-h) und "Kuehler h,x" -
+# das log-p-h- und das h,x-Diagramm sind jetzt normale Kacheln (bis 2x2,
+# dazu je eine Leistungsdaten-Kachel), siehe _migrate_plant_pages().
+MAX_DASHBOARDS = 4
+
+
+def default_screens(mode):
+    """Standard-Dashboards einer Betriebsart: 4 gleiche Profile."""
+    profiles = [{"id": "dashboard%d" % n, "name": "Dashboard %d" % n, "grid": {"cols": 4, "rows": 3},
+                 "widgets": _clone_default_dashboard_widgets(mode)} for n in range(1, MAX_DASHBOARDS + 1)]
+    return {
+        # Multi-Dashboard: je Profil eigenes Raster und eigene Kacheln;
+        # "active_dashboard_id" merkt sich die zuletzt gewählte Ansicht.
+        "dashboards": profiles,
+        "active_dashboard_id": "dashboard1",
+        # Dashboard-Wechsel am Gerät: Wischen nach links/rechts, und optional
+        # automatisches Durchwechseln (0 = aus). Nach einer Berührung wartet
+        # der automatische Wechsel auto_rotate_pause_s Sekunden. Welche
+        # Dashboards mitlaufen, steht je Profil im Feld "rotate" (Standard ja).
+        "swipe": True,
+        # Dashboard-Tabs mittig in der Statusleiste (Web-UI: Dashboard-Editor
+        # -> "Dashboard-Wechsel am Tab5")
+        "show_tabs": True,
+        "auto_rotate_s": 0,
+        "auto_rotate_pause_s": 60,
+    }
 
 
 DEFAULTS = {
@@ -239,22 +318,10 @@ DEFAULTS = {
         "base_url": "http://192.168.1.10:5031",
     },
     "atom_boards": [
-        # Bis zu 2 unabhängige M5Stack-Atom-2-Relais-Boards (Phase C -
-        # Nutzer hat inzwischen ein zweites Board, je 2
-        # Relais). Jedes Board bekommt genau EIN "relay_pair"-Dashboard-
-        # Widget (siehe screens.dashboard.widgets weiter unten,
-        # "board_index" verweist per Index hierher). Standardmäßig AUS,
-        # bis eine echte IP-Adresse eingetragen ist. WICHTIG: In der
-        # config.json JEDES ATOM-BOARDS SELBST muss zusätzlich
-        # "partner_ip" auf die IP-Adresse DIESES Tab5 gesetzt werden,
-        # damit der Atom bei einer lokalen Änderung (Taster/eigenes
-        # Web-UI) automatisch Bescheid gibt (siehe web_server.py
-        # "/api/sync") - sonst zeigt das Tab5 nur beim nächsten Refresh-
-        # Zyklus (nicht sofort) den neuen Zustand. Das Sync-Protokoll
-        # selbst verrät nicht, von welchem Board es kommt - web_server.py
-        # ordnet eingehende /api/sync-Aufrufe daher über die Quell-IP der
-        # Verbindung einem der beiden base_url-Hosts zu (unverifiziert,
-        # bitte auf Hardware testen).
+        # Bis zu 2 M5Stack-Atom-Relais-Boards (je 2 Relais), einstellbar
+        # unter /switches. Standardmaessig AUS, bis eine Adresse eingetragen
+        # ist. Im Atom selbst "partner_ip" auf die IP DIESES Tab5 setzen,
+        # dann meldet er Taster-Klicks sofort (GET /api/sync).
         {"name": "Atom-Switch-1", "base_url": "", "enabled": False},
         {"name": "Atom-Switch-2", "base_url": "", "enabled": False},
     ],
@@ -303,9 +370,6 @@ DEFAULTS = {
         "external_sources": [
             {"name": "Extern 1", "base_url": "", "enabled": False},
             {"name": "Extern 2", "base_url": "", "enabled": False},
-            {"name": "Extern 3", "base_url": "", "enabled": False},
-            {"name": "Extern 4", "base_url": "", "enabled": False},
-            {"name": "Extern 5", "base_url": "", "enabled": False},
         ],
     },
     "iaq": {
@@ -333,6 +397,9 @@ DEFAULTS = {
         # /system im Web-UI. Leer = kein Schutz. Gespeichert wird nur Salt + Hash.
         "auth_hash": "",
         "auth_salt": "",
+        # Farbvariante der Web-Oberfläche (static/theme-<variante>.css, Route /theme.css):
+        # "blue" = Blau der Layout-Vorlage mit Farbverlauf, "red" = einfarbig rot (#e40613)
+        "color_variant": "blue",
     },
     "microphone": {
         "sample_window": 512,
@@ -362,49 +429,20 @@ DEFAULTS = {
     # über das Web-UI unter /widgets bearbeitbar sein (siehe web_server.py)
     # - Web-UI überschreibt genau diesen Abschnitt, ohne dass die Tab5-
     # Firmware neu geflasht werden muss.
-    "screens": {
-        # Multi-Dashboard-Feature (Nutzerwunsch: "Dashboard 1"/"Dashboard 2"
-        # umschaltbar, z.B. für Arbeit/Zuhause, ohne jedes Mal Widgets neu
-        # einzutragen) - GENAU 2 Profile (wie bei "atom_boards", keine
-        # beliebig lange Liste), jedes mit eigenem Grid + eigener Widget-
-        # Liste. "active_dashboard_id" merkt sich die zuletzt gewählte
-        # Ansicht über einen Neustart hinweg (siehe main.py).
-        "dashboards": [
-            {"id": "dashboard1", "name": "Dashboard 1",
-             "grid": {"cols": 4, "rows": 3},
-             "widgets": _clone_default_dashboard_widgets()},
-            {"id": "dashboard2", "name": "Dashboard 2",
-             "grid": {"cols": 4, "rows": 3},
-             "widgets": _clone_default_dashboard_widgets()},
-            # Drittes Profil (Nutzerwunsch) - gleiche Standardbelegung wie
-            # die anderen beiden, der Nutzer kann es danach frei umbauen.
-            # _migrate_dashboard3() unten holt dieses Profil auch auf
-            # Geräten nach, die schon eine config.json mit nur 2 Profilen
-            # gespeichert haben (siehe dortigen Docstring).
-            {"id": "dashboard3", "name": "Dashboard 3",
-             "grid": {"cols": 4, "rows": 3},
-             "widgets": _clone_default_dashboard_widgets()},
-            # Viertes Profil (Nutzerwunsch) - ersetzt das frühere, separate
-            # Sensor-Dashboard (zu rechenintensiv). Gleiche Standardbelegung,
-            # frei umbaubar, z.B. mit Diagramm-Widgets für die Sensoren.
-            {"id": "dashboard4", "name": "Dashboard 4",
-             "grid": {"cols": 4, "rows": 3},
-             "widgets": _clone_default_dashboard_widgets()},
-        ],
-        "active_dashboard_id": "dashboard1",
-        # Dashboard-Wechsel am Gerät: Wischen nach links/rechts, und optional
-        # automatisches Durchwechseln (0 = aus). Nach einer Berührung wartet
-        # der automatische Wechsel auto_rotate_pause_s Sekunden. Welche
-        # Dashboards mitlaufen, steht je Profil im Feld "rotate" (Standard ja).
-        "swipe": True,
-        # Dashboard-Tabs mittig in der Statusleiste (Web-UI: Dashboard-Editor
-        # -> "Dashboard-Wechsel am Tab5")
-        "show_tabs": True,
-        "auto_rotate_s": 0,
-        "auto_rotate_pause_s": 60,
-    },
+    # Dashboards der AKTIVEN Betriebsart (siehe default_screens() oben und
+    # edition.py); die der anderen Betriebsart liegen in "parked_screens".
+    "screens": default_screens(edition.NAME),
+    "mode": edition.NAME,
+    "parked_screens": {},
     "brightness": 80,
-    "theme_mode": "dark",   # "dark" | "light" - siehe theme.py::set_mode(), jetzt im Web-UI (/system) statt auf dem Tab5-Screen
+    # Ausrichtung des Displays (layout_view.py): "landscape" (1280x720) oder
+    # "portrait" (720x1280, Raster 2x4/2x5 je Dashboard). Wirkt nach Neustart.
+    # flip = um 180° gedreht, falls das Bild auf dem Kopf steht.
+    "display": {"orientation": "landscape", "flip": False},
+    "theme_mode": "dark",   # dark | light | night | terminal | contrast | custom - theme.py::set_mode(), Web-UI /system
+    # Eigene Farben fuer theme_mode "custom" ("#rrggbb"; fg_dim/fg_faint leer = gemischt), siehe theme.py
+    "theme_colors": {"bg": "#000000", "fg": "#eef0f2", "fg_dim": "", "fg_faint": "", "accent": "#c9a15a",
+                     "up": "#7fae7a", "amber": "#f5b942", "red": "#ff5555"},
     "language": "de",       # "de" | "en" - siehe i18n.py::set_lang(), jetzt im Web-UI (/system) statt auf dem Tab5-Screen
 }
 
@@ -440,11 +478,15 @@ def load():
         return _dirty_cfg
     cfg = _load_raw()
     cfg = _merge_defaults(cfg, DEFAULTS)
+    _migrate_mode(cfg)
     _migrate_atom_config(cfg)
-    _migrate_atom_switches_to_relay_pairs(cfg)
+    _migrate_atom_switches_to_relay_pairs(cfg)   # ganz alte Einzel-Dashboard-Config
     _migrate_dashboard_profiles(cfg)
+    _migrate_plant_pages(cfg)
     _migrate_missing_dashboards(cfg)
     _migrate_sensor_tiles(cfg)
+    _migrate_atom_switch_widgets(cfg)            # je Dashboard-Profil
+    _drop_foreign_widgets(cfg)
     _migrate_widget_fields(cfg)
     _drop_obsolete_keys(cfg)
     return cfg
@@ -495,6 +537,93 @@ def _migrate_sensor_tiles(cfg):
                 w["sensor"] = "hub1"
             if wtype == "climate_ext" and w.get("title") == "RAUMKLIMA EXT.":
                 del w["title"]
+            kept.append(w)
+        profile["widgets"] = kept
+
+
+def _migrate_atom_config(cfg):
+    """Ganz alte Configs: EIN "atom"-Key statt der Liste "atom_boards". Idempotent."""
+    legacy = cfg.pop("atom", None)
+    if not isinstance(legacy, dict):
+        return
+    boards = cfg.setdefault("atom_boards", [])
+    if boards and boards[0].get("base_url"):
+        return
+    if not boards:
+        boards.append({})
+    boards[0]["name"] = boards[0].get("name") or "Atom-Switch-1"
+    boards[0]["base_url"] = legacy.get("base_url", "")
+    boards[0]["enabled"] = legacy.get("enabled", False)
+
+
+def _migrate_atom_switch_widgets(cfg):
+    """Alte Einzel-Schalter (ha_switch mit backend "atom", je ein Relais) zu
+    EINER relay_pair-Kachel (Board 1) zusammenfuehren - je Dashboard-Profil.
+    Titel werden zu den Relais-Beschriftungen, Position/an-aus vom ersten.
+    Laeuft vor _migrate_widget_fields(), damit dort kein zweites
+    atom1_switches angehaengt wird. Idempotent."""
+    for profile in (cfg.get("screens", {}) or {}).get("dashboards", []) or []:
+        widgets = profile.get("widgets") or []
+        legacy = [w for w in widgets if w.get("type") == "ha_switch" and w.get("backend") == "atom"]
+        if not legacy:
+            continue
+        legacy.sort(key=lambda w: w.get("relay_id") or 0)
+        first = legacy[0]
+        labels = [w.get("title") or ("Relais %s" % w.get("relay_id", "?")) for w in legacy][:2]
+        while len(labels) < 2:
+            labels.append("Relais %d" % (len(labels) + 1))
+        insert_at = widgets.index(first)
+        for w in legacy:
+            widgets.remove(w)
+        if any(w.get("id") == "atom1_switches" for w in widgets):
+            continue
+        widgets.insert(insert_at, {
+            "id": "atom1_switches", "type": "relay_pair",
+            "position": first.get("position", "r1-c1"), "board_index": 0, "labels": labels,
+            "enabled": any(w.get("enabled", True) for w in legacy),
+        })
+
+
+def _migrate_mode(cfg):
+    """Betriebsart in der Config festhalten (edition.py hat sie beim Start
+    schon aus derselben Datei gelesen bzw. bei alten Configs erraten) und
+    "parked_screens" anlegen. Idempotent."""
+    if cfg.get("mode") not in edition.MODES:
+        cfg["mode"] = edition.NAME
+    if not isinstance(cfg.get("parked_screens"), dict):
+        cfg["parked_screens"] = {}
+    cfg["parked_screens"].pop(cfg["mode"], None)   # die aktive liegt in "screens"
+
+
+def switch_mode(cfg, new_mode):
+    """Betriebsart wechseln (Web-UI /system): Dashboards der bisherigen
+    Betriebsart parken, die der neuen zurückholen (oder deren Standard).
+    Wirkt nach dem Neustart, den der Aufrufer auslöst. -> True bei Wechsel."""
+    if new_mode not in edition.MODES or new_mode == cfg.get("mode"):
+        return False
+    parked = cfg.get("parked_screens")
+    if not isinstance(parked, dict):
+        parked = cfg["parked_screens"] = {}
+    parked[cfg.get("mode") or edition.NAME] = cfg.get("screens")
+    cfg["screens"] = parked.pop(new_mode, None) or default_screens(new_mode)
+    cfg["mode"] = new_mode
+    return True
+
+
+def _drop_foreign_widgets(cfg):
+    """Kacheln entfernen, die es in der aktiven Betriebsart nicht gibt (siehe
+    edition.py) - z.B. nach einem Wechsel von tab5-online/tab5-hmi oder
+    tab5-dash. Betrifft nur cfg["screens"], die geparkten Dashboards der
+    anderen Betriebsart bleiben unangetastet. Klima/Luftqualität bleiben nur
+    mit einer hier verfügbaren Quelle. Idempotent."""
+    for profile in (cfg.get("screens", {}) or {}).get("dashboards", []) or []:
+        kept = []
+        for w in profile.get("widgets") or []:
+            wtype = w.get("type")
+            if wtype not in edition.WIDGET_TYPES:
+                continue
+            if wtype in ("climate", "air_quality") and (w.get("sensor") or "internal") not in edition.TILE_SOURCES:
+                continue
             kept.append(w)
         profile["widgets"] = kept
 
@@ -737,25 +866,6 @@ def _merge_defaults(cfg, defaults):
     return result
 
 
-def _migrate_atom_config(cfg):
-    """Frühere Version: EIN "atom"-Key mit einer einzigen Board-Verbindung
-    - jetzt "atom_boards", eine Liste (Phase C - Nutzer
-    hat inzwischen ein zweites physisches Atom-Relais-Board). Reine No-Op,
-    sobald einmal migriert (dann gibt es "atom" nicht mehr, nur noch
-    "atom_boards")."""
-    legacy = cfg.pop("atom", None)
-    if legacy is None:
-        return
-    boards = cfg.setdefault("atom_boards", [])
-    if boards and boards[0].get("base_url"):
-        return  # atom_boards wurde inzwischen schon anderweitig befüllt
-    if not boards:
-        boards.append({})
-    boards[0]["name"] = boards[0].get("name") or "Atom-Switch-1"
-    boards[0]["base_url"] = legacy.get("base_url", "")
-    boards[0]["enabled"] = legacy.get("enabled", False)
-
-
 def _migrate_atom_switches_to_relay_pairs(cfg):
     """Frühere Version: Licht/Steckdose waren zwei GETRENNTE ha_switch-
     Widgets (jeweils backend="atom", eigener relay_id) - jetzt EIN
@@ -840,6 +950,75 @@ def _migrate_dashboard_profiles(cfg):
     screens.setdefault("active_dashboard_id", "dashboard1")
 
 
+# Frühere feste Seiten (hmi): Name -> Kachel-Typ der Seite
+_PLANT_PAGES = {"Kaelteanlage": "hub_lgph", "Kuehler h,x": "hub_hx"}
+_LGPH_SETTING_KEYS = ("refrigerant", "pressure_mode", "eta_is", "water_flow_m3h", "water_cp",
+                      "energy_meters", "eta_motor")
+
+
+def _page_tile(profile, tile_type):
+    """Die eine eingeschaltete Kachel einer unveränderten festen Seite
+    (sonst None - dann hat der Nutzer die Seite selbst umgebaut)."""
+    on = [w for w in profile.get("widgets", []) if w.get("enabled", True)]
+    if len(on) == 1 and on[0].get("type") == tile_type:
+        return on[0]
+    return None
+
+
+def _migrate_plant_pages(cfg):
+    """Höchstens MAX_DASHBOARDS Dashboards. Die früheren festen Seiten
+    "Kaelteanlage" (Dashboard 4, log p-h über die ganze Seite) und "Kuehler
+    h,x" (Dashboard 5) entfallen: Dashboard 4 wird ein normales Dashboard
+    mit den Diagrammen als 2x2-Kacheln oben und ihren Leistungsdaten (2x1)
+    darunter - die Einstellungen der log-p-h-Kachel bleiben erhalten.
+    Weitere Profile ab dem fünften werden entfernt. Idempotent (danach gibt
+    es weder die Namen noch ein fünftes Profil)."""
+    screens = cfg.setdefault("screens", {})
+    profiles = screens.get("dashboards")
+    if not isinstance(profiles, list):
+        return
+    lgph_tile = hx_tile = None
+    page4 = None
+    keep = []
+    for p in profiles:
+        page_type = _PLANT_PAGES.get(p.get("name"))
+        if page_type == "hub_hx" and p.get("id") == "dashboard5":
+            hx_tile = _page_tile(p, "hub_hx")
+            continue                       # Seite "Kuehler h,x" entfällt
+        if page_type == "hub_lgph" and p.get("id") == "dashboard4":
+            lgph_tile = _page_tile(p, "hub_lgph")
+            page4 = p
+        keep.append(p)
+    del keep[MAX_DASHBOARDS:]
+    profiles[:] = keep
+    if page4 is not None and page4 in keep and lgph_tile is not None:
+        # Unveränderte Seite -> normales Dashboard (eine selbst umgebaute
+        # Seite bleibt, wie sie ist; nur die Kacheln werden auf 2x2 begrenzt)
+        page4["name"] = "Dashboard %d" % (keep.index(page4) + 1)
+        # Hochkant wieder automatisch aus dem Querformat ableiten
+        page4.pop("portrait_layout", None)
+        page4.pop("portrait_rows", None)
+        widgets = page4.setdefault("widgets", [])
+        lgph_tile.update({"position": "r1-c1", "col_span": 2, "row_span": 2})
+        values = {"id": "lgph_values", "type": "hub_lgph_values", "position": "r3-c1",
+                  "col_span": 2, "row_span": 1, "enabled": True}
+        for k in _LGPH_SETTING_KEYS:
+            if k in lgph_tile:
+                values[k] = json.loads(json.dumps(lgph_tile[k]))
+        widgets.append(values)
+        if hx_tile is not None:
+            hx = dict(hx_tile)
+            hx.update({"position": "r1-c3", "col_span": 2, "row_span": 2})
+            widgets.append(hx)
+            widgets.append({"id": "hx_values", "type": "hub_hx_values", "position": "r3-c3",
+                            "col_span": 2, "row_span": 1, "enabled": True})
+        for w in widgets:
+            w.pop("portrait", None)
+    ids = [p.get("id") for p in keep]
+    if screens.get("active_dashboard_id") not in ids and ids:
+        screens["active_dashboard_id"] = ids[0]
+
+
 def _migrate_missing_dashboards(cfg):
     """Hängt alle Standard-Profile aus DEFAULTS an, deren id in der
     gespeicherten config.json noch fehlt (z.B. "dashboard4" auf einem Gerät,
@@ -850,31 +1029,6 @@ def _migrate_missing_dashboards(cfg):
     for default_profile in DEFAULTS["screens"]["dashboards"]:
         if default_profile.get("id") not in existing:
             profiles.append(json.loads(json.dumps(default_profile)))
-
-
-def _migrate_dashboard3(cfg):
-    """Drittes Dashboard-Profil (Nutzerwunsch) - für ein
-    Gerät, das schon eine config.json mit genau den früher üblichen 2
-    Profilen gespeichert hat, kommt "dashboard3" NICHT automatisch über
-    _merge_defaults() hinzu (das mischt nur fehlende TOP-LEVEL-Keys ein,
-    "screens.dashboards" existiert auf so einem Gerät ja bereits als
-    2-elementige Liste, siehe _migrate_widget_fields()-Docstring für das
-    allgemeine Problem). Läuft NACH _migrate_dashboard_profiles() (die
-    baut "dashboards" ggf. erst aus der uralten Einzel-Struktur auf) und
-    VOR _migrate_widget_fields() (die den Katalog-Inhalt jedes einzelnen
-    Profils auffüllt - auch eines frisch hier angehängten). Rein additiv:
-    bereits vorhandene Profile (auch ein vom Nutzer selbst angelegtes mit
-    einer anderen id als "dashboard3") bleiben unangetastet, idempotent."""
-    profiles = cfg.setdefault("screens", {}).setdefault("dashboards", [])
-    if any(p.get("id") == "dashboard3" for p in profiles):
-        return
-    if len(profiles) >= 3:
-        return  # Nutzer hat schon ein drittes, anders benanntes Profil
-    default_profile = next(
-        (p for p in DEFAULTS["screens"]["dashboards"] if p.get("id") == "dashboard3"), None)
-    if default_profile is None:
-        return
-    profiles.append(json.loads(json.dumps(default_profile)))
 
 
 def _migrate_widget_fields(cfg):

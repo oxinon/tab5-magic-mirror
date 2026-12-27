@@ -1,6 +1,6 @@
 """
-Hintergrund-Worker fuer blockierende Netzwerk-Abrufe (widget_sources.py/
-api_client.py) - haelt den Haupt-Thread (LVGL/Touch/Uhr) frei von
+Hintergrund-Worker fuer blockierende Netzwerk-Abrufe (widget_sources.py,
+atom_client.py) - haelt den Haupt-Thread (LVGL/Touch/Uhr) frei von
 Netzwerk-I/O. Bestaetigt per diagnose_thread.py: der ESP32-P4 fuehrt
 _thread-Threads echt parallel aus (nicht nur kooperativ), der
 Hauptthread wird waehrend eines Hintergrund-Threads NICHT blockiert.
@@ -19,8 +19,7 @@ es praktisch nie (die meisten Widgets aktualisieren sich ohnehin nur alle
 RAM fuer Thread-Stacks belegen, ohne einen echten Vorteil zu bringen.
 
 EXPONENTIELLES BACKOFF (Optimierungs-Backlog Punkt 5, siehe HANDOFF.md):
-Nach dem gleichen Prinzip wie ApiClient.FAIL_BACKOFF_S (api_client.py) -
-eine Quelle, die gerade nicht antwortet (z.B. Home Assistant offline),
+Eine Quelle, die gerade nicht antwortet (z.B. ein Server offline),
 soll nicht bei JEDEM fälligen Zyklus erneut einen Hintergrund-Thread
 "verschwenden", nur um wieder zu scheitern. Anders als bei ApiClient (ein
 fester 60s-Backoff für ALLE Aufrufer gemeinsam) wird hier PRO widget_id

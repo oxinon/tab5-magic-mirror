@@ -15,6 +15,7 @@ aufgebaut zu werden - siehe TODO in README.md.
 """
 
 from theme import COLORS
+from widgets import screen
 from lvgl_safety import lvgl_safe_callback
 
 try:
@@ -24,6 +25,10 @@ except ImportError:
     _HAS_LVGL = False
 
 BAR_HEIGHT = 44
+
+# Zuletzt angezeigter Akku-/Ladezustand (modulweit, überlebt den Neubau
+# der StatusBar bei einem Live-Reload).
+_last_state = {"percent": 100, "charging": False}
 
 if _HAS_LVGL:
     # (Schwellwert in %, Symbol) - von voll nach leer, erster Treffer gewinnt
@@ -75,6 +80,14 @@ def _set_label_dots(label):
                 pass
 
 
+def _tab_label(name, tab_w):
+    """Schmale Tabs (hochkant): "Dashboard 3" -> "Dash 3"; eigene Namen
+    bleiben und werden bei Bedarf mit "..." gekürzt."""
+    if tab_w < 140 and name.lower().startswith("dashboard "):
+        return "Dash " + name[10:].strip()
+    return name
+
+
 def _tab_font():
     # 20px passt gut in die 44px hohe Leiste; nicht jede Firmware hat
     # jede Montserrat-Größe einkompiliert -> auf 16 zurückfallen.
@@ -101,7 +114,8 @@ class StatusBar:
             raise RuntimeError("StatusBar benötigt lvgl/m5ui (nur auf der Tab5 verfügbar)")
 
         self.bar = lv.obj(parent)
-        self.bar.set_size(1280, BAR_HEIGHT)
+        w = screen.W   # 1280 quer, 720 hochkant
+        self.bar.set_size(w, BAR_HEIGHT)
         self.bar.set_pos(0, 0)
         self.bar.set_style_bg_color(_hex(COLORS["bg"]), 0)
         self.bar.set_style_border_width(0, 0)
@@ -150,7 +164,7 @@ class StatusBar:
         # kritischen, amber bei Warnungen; daneben die Anzahl bei mehreren.
         self.alarm_icon = lv.label(self.bar)
         self.alarm_icon.set_style_text_font(lv.font_montserrat_16, 0)
-        self.alarm_icon.set_pos(1080, 20)
+        self.alarm_icon.set_pos(w - 185, 20)
         self.alarm_icon.add_flag(lv.obj.FLAG.HIDDEN)
         self._alarm_state = None
 
@@ -158,13 +172,17 @@ class StatusBar:
         self.wifi_icon = lv.label(self.bar)
         self.wifi_icon.set_style_text_font(lv.font_montserrat_16, 0)
         self.wifi_icon.set_text(lv.SYMBOL.WIFI)
-        self.wifi_icon.set_pos(1140, 20)
+        self.wifi_icon.set_pos(w - 140, 20)
 
-        # Lade-Symbol (nur sichtbar, wenn geladen wird - siehe set_battery)
+        # Lade-Symbol (nur sichtbar, wenn USB-Strom anliegt - siehe set_battery)
+        # Textfarbe explizit aus dem Theme setzen (wie WLAN/Akku). Vorher
+        # fehlte das: Das Label nutzte die LVGL-Standardfarbe (dunkelgrau)
+        # und war im Dark-Mode auf schwarzem Hintergrund unsichtbar.
         self.charge_icon = lv.label(self.bar)
         self.charge_icon.set_style_text_font(lv.font_montserrat_16, 0)
+        self.charge_icon.set_style_text_color(_hex(COLORS["fg"]), 0)
         self.charge_icon.set_text(lv.SYMBOL.CHARGE)
-        self.charge_icon.set_pos(1178, 20)
+        self.charge_icon.set_pos(w - 102, 20)
         self.charge_icon.add_flag(lv.obj.FLAG.HIDDEN)
 
         # Akku-Icon (ganz rechts). Nutzerwunsch: keine Prozent-/Spannungs-
@@ -172,7 +190,7 @@ class StatusBar:
         # der /system-Seite im Web-UI.
         self.battery_icon = lv.label(self.bar)
         self.battery_icon.set_style_text_font(lv.font_montserrat_16, 0)
-        self.battery_icon.set_pos(1200, 20)
+        self.battery_icon.set_pos(w - 80, 20)
         self.battery_icon.set_style_text_color(_hex(COLORS["fg"]), 0)
 
         self._tab_switching = False
@@ -181,21 +199,35 @@ class StatusBar:
             self._build_tabs(tabs[:TAB_MAX], active_tab_id, on_tab_selected)
 
         self.set_wifi_connected(False)
-        self.set_battery(100)
+        # Letzten bekannten Akku-/Ladezustand übernehmen: Bei einem Live-
+        # Reload (z.B. Theme-Wechsel) wird die Leiste neu gebaut - sonst
+        # wäre der Blitz bis zum nächsten 5-s-Zyklus kurz verschwunden.
+        self.set_battery(_last_state["percent"], charging=_last_state["charging"])
 
     def _build_tabs(self, tabs, active_tab_id, on_tab_selected):
         count = len(tabs)
-        total_w = count * TAB_WIDTH + (count - 1) * TAB_GAP
-        x = (1280 - total_w) // 2
+        # Platz zwischen Burger-Icon (links, inkl. Trefferzone) und Alarm/
+        # WLAN/Akku (rechts). Quer passen die Tabs mittig in voller Breite;
+        # hochkant (720 px) werden sie schmaler und füllen den freien Platz.
+        left, right = 92, screen.W - 190
+        tab_w, gap = TAB_WIDTH, TAB_GAP
+        total_w = count * tab_w + (count - 1) * gap
+        if (screen.W - total_w) // 2 >= left and (screen.W + total_w) // 2 <= right:
+            x = (screen.W - total_w) // 2
+        else:
+            gap = 6
+            tab_w = max(48, (right - left - (count - 1) * gap) // count)
+            total_w = count * tab_w + (count - 1) * gap
+            x = left + max(0, (right - left - total_w) // 2)
         y = (BAR_HEIGHT - TAB_HEIGHT) // 2
-        font = _tab_font()
+        font = _tab_font() if tab_w >= 140 else lv.font_montserrat_16
 
         for tab in tabs:
             pid = tab["id"]
             active = (pid == active_tab_id)
 
             btn = lv.obj(self.bar)
-            btn.set_size(TAB_WIDTH, TAB_HEIGHT)
+            btn.set_size(tab_w, TAB_HEIGHT)
             btn.set_pos(x, y)
             btn.set_style_radius(8, 0)
             btn.set_style_pad_all(0, 0)
@@ -214,10 +246,10 @@ class StatusBar:
                 text_color = COLORS["fg_dim"]
 
             label = lv.label(btn)
-            label.set_text(tab.get("name", pid))
+            label.set_text(_tab_label(tab.get("name", pid), tab_w))
             label.set_style_text_font(font, 0)
             label.set_style_text_color(_hex(text_color), 0)
-            label.set_width(TAB_WIDTH - 16)
+            label.set_width(tab_w - 12)
             _set_label_dots(label)
             try:
                 label.set_style_text_align(lv.TEXT_ALIGN.CENTER, 0)
@@ -234,7 +266,7 @@ class StatusBar:
                                  lv.EVENT.CLICKED, None)
 
             self.tab_buttons.append(btn)
-            x += TAB_WIDTH + TAB_GAP
+            x += tab_w + gap
 
     def _make_tab_handler(self, profile_id, on_tab_selected):
         # Gleicher Ablauf wie die Profil-Buttons im Burger-Menü: der
@@ -281,6 +313,8 @@ class StatusBar:
             self._last_symbol = symbol
             self.battery_icon.set_text(symbol)
 
+        _last_state["percent"] = percent
+        _last_state["charging"] = bool(charging)
         if charging:
             self.charge_icon.remove_flag(lv.obj.FLAG.HIDDEN)
         else:

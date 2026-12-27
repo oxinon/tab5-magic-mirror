@@ -10,9 +10,15 @@ function fmtMetric(v, digits, unit) {
 }
 
 function applyClimate(tile, reading) {
-  if (!reading || !reading.ok) { tile.textContent = 'nicht verfügbar'; return; }
+  if (!reading || !reading.ok) { tile.textContent = t('nicht verfügbar'); return false; }
   tile.textContent = fmtMetric(reading.temp_c, 1, '°C') + ' · ' +
     fmtMetric(reading.humidity, 0, '%') + ' · IAQ ' + fmtMetric(reading.iaq_score, 0, '');
+  return true;
+}
+
+function listHtml(items) {
+  if (!items || !items.length) return '<span class="hint">keine Einträge</span>';
+  return '<ul>' + items.map(i => '<li>' + escHtml(i) + '</li>').join('') + '</ul>';
 }
 
 // Kurzfassung einer SensorHub-Kachel für die Live-Vorschau (gleiche Werte
@@ -25,12 +31,12 @@ function hubTileText(type, hub) {
   if (type === 'hub_noise') {
     const n = sec.noise || {};
     if (!n.present || !n.ok) return n.msg || 'kein Mikrofon am Hub';
-    return f(n.db, 0, ' dB') + ' · Spitze ' + f(n.peak_db, 0, ' dB') + ' · Leq ' + f(n.leq, 0, ' dB');
+    return f(n.db, 0, ' dB') + ' · ' + t('Spitze') + ' ' + f(n.peak_db, 0, ' dB') + ' · Leq ' + f(n.leq, 0, ' dB');
   }
   if (type === 'hub_motion') {
     const m = sec.motion || {};
     if (!m.present) return 'kein Beschleunigungssensor am Hub';
-    return ((m.alarm_active || m.triggered) ? 'ALARM' : 'ruhig') + ' · ' + f(m.deviation_g, 3, ' g') +
+    return ((m.alarm_active || m.triggered) ? 'ALARM' : t('ruhig')) + ' · ' + f(m.deviation_g, 3, ' g') +
       ' · STA/LTA ' + f(m.ratio, 1) + '/' + f(m.trigger_ratio, 1);
   }
   if (type === 'hub_cooling') {
@@ -38,7 +44,7 @@ function hubTileText(type, hub) {
     if (!c.present) return 'keine Messwerte der Kälteanlage';
     const inp = c.inputs || {};
     const v = (k, n) => (inp[k] && inp[k].ok) ? f(inp[k].value, n) : '--';
-    return 'HD ' + v('hp', 1) + ' / ND ' + v('lp', 1) + ' bar · SH ' + f(c.superheat, 1, ' K') +
+    return t('HD') + ' ' + v('hp', 1) + ' / ' + t('ND') + ' ' + v('lp', 1) + ' bar · SH ' + f(c.superheat, 1, ' K') +
       ' · SC ' + f(c.subcooling, 1, ' K');
   }
   if (type === 'hub_energy') {
@@ -52,7 +58,15 @@ function hubTileText(type, hub) {
     const y = sec.system || {};
     const up = y.uptime_s == null ? '--' : (y.uptime_s < 3600 ? Math.floor(y.uptime_s / 60) + ' min' :
       Math.floor(y.uptime_s / 3600) + ' h');
-    return 'online · CPU ' + f(y.cpu_temp_c, 1, ' °C') + ' · Laufzeit ' + up + ' · ' + (y.ip || '');
+    return 'online · CPU ' + f(y.cpu_temp_c, 1, ' °C') + ' · ' + t('Laufzeit') + ' ' + up + ' · ' + (y.ip || '');
+  }
+  if (type === 'hub_hx') {
+    const h = sec.hx;
+    if (!h) return 'Hub liefert kein h,x (SensorHub aktualisieren)';
+    if (!h.ok) return h.msg || 'keine Messwerte vor/nach Kühler';
+    const v = h.values || {};
+    return '1 ' + f(v.t1, 1, ' °C') + '/' + f(v.rh1, 0, ' %') + ' → 2 ' + f(v.t2, 1, ' °C') + '/' + f(v.rh2, 0, ' %') +
+      (v.k_t != null ? ' · K ' + f(v.k_t, 1, ' °C') : '') + (v.q_total_kw != null ? ' · Q ' + f(v.q_total_kw, 1, ' kW') : ' · Δh ' + f(v.dh, 1, ' kJ/kg'));
   }
   if (type === 'hub_diff') {
     const d = hub.diff || {};
@@ -79,11 +93,6 @@ function showHubAlarms(hub) {
     escHtml(a.text) + '</span>').join(' ');
 }
 
-function listHtml(items) {
-  if (!items || !items.length) return '<span class="hint">keine Einträge</span>';
-  return '<ul>' + items.map(i => '<li>' + escHtml(i) + '</li>').join('') + '</ul>';
-}
-
 // Rendert eine Kachel anhand ihres Snapshot-Daten-Dicts (siehe
 // SNAPSHOT_TYPES in web_server.py / widget_catalog.py::get_snapshot()) -
 // dieselben Feldnamen wie die jeweilige widget_sources.py::fetch_X()-
@@ -95,7 +104,12 @@ function applySnapshot(valueEl, type, data) {
     valueEl.textContent = fmtMetric(data.temperature, 1, '°' + (data.unit || 'C')) +
       ' · ' + (data.description || '');
   } else if (type === 'news') {
-    valueEl.innerHTML = listHtml((data.items || []).slice(0, 4));
+    const items = (data.items || []).slice(0, 4).map(it => typeof it === 'string' ? {title: it} : it);
+    valueEl.innerHTML = (data.source_name ? '<span class="hint">' + escHtml(data.source_name) + '</span>' : '') +
+      (items.length ? '<ul>' + items.map(it => '<li><b>' + escHtml(it.title || '') + '</b>' +
+        (it.time ? ' <span class="hint">' + escHtml(it.time) + '</span>' : '') +
+        (it.text ? '<br><span class="hint">' + escHtml(it.text) + '</span>' : '') + '</li>').join('') + '</ul>'
+        : '<span class="hint">keine Einträge</span>');
   } else if (type === 'crypto') {
     valueEl.innerHTML = listHtml((data.prices || []).map(p =>
       p.ticker + ': ' + fmtMetric(p.price, 2, ' ' + (p.currency || '').toUpperCase())));
@@ -115,37 +129,55 @@ function applySnapshot(valueEl, type, data) {
     valueEl.textContent = fmtMetric(data.value_cm, 0, ' cm') + ' (' + (data.station_name || '') + ')';
   } else if (type === 'ews') {
     valueEl.textContent = 'Level ' + fmtMetric(data.emergency_level, 0, '') + ' · ' +
-      fmtMetric(data.concurrent_count, 0, ' gleichzeitig');
+      fmtMetric(data.concurrent_count, 0, ' ' + t('gleichzeitig'));
   } else if (type === 'defcon') {
     valueEl.innerHTML = listHtml((data.regions || []).map(r => r.name + ': ' + r.value));
   } else if (type === 'server_status') {
     // Format bestätigt aus widget_catalog.py::_fetch_server_status():
     // {"ok", "running", "total", "containers": [{"name","status"}]}
     const containers = data.containers || [];
-    let html = (data.running != null ? (data.running + '/' + data.total + ' Container laufen') : 'Status OK');
+    let html = (data.running != null ? t('{a}/{b} Container laufen', {a: data.running, b: data.total}) : 'Status OK');
     if (containers.length) {
-      html += listHtml(containers.map(c => c.name + ': ' + (c.status === 'running' ? 'läuft' : c.status)));
+      html += listHtml(containers.map(c => c.name + ': ' + (c.status === 'running' ? t('läuft') : c.status)));
     }
     valueEl.innerHTML = html;
   } else if (type === 'pc_status') {
     valueEl.textContent = fmtMetric(data.cpu_usage, 0, '% CPU') + ' · ' +
       fmtMetric(data.cpu_temp, 0, '°C') + (data.gpu_usage != null ? (' · ' + fmtMetric(data.gpu_usage, 0, '% GPU')) : '');
+  } else if (type === 'dc_monitor' || type === 'dc_monitor_light') {
+    // KI-Widget: Stufe, Herkunft + Zeit der Kurzfassung, Text
+    const src = t({'ki': 'KI-Kurzfassung', 'ki-analyse': 'KI-Analyse', 'regel': 'Regel (ohne KI)'}[data.summary_source] || '');
+    let when = '';
+    if (data.summary_clock) when = (data.summary_source === 'regel' ? t('Stand') + ' ' : '') + data.summary_clock;
+    const meta = [src, when].filter(Boolean).join(' · ');
+    let html = '<b>' + escHtml(data.status_text || '') + '</b>' +
+      (data.health != null ? ' · Health ' + escHtml(String(data.health)) + ' %' : '');
+    if (type === 'dc_monitor') {
+      if (data.headline) html += '<br>' + escHtml(data.headline);
+      if (meta) html += '<br><span class="hint">' + escHtml(meta) + '</span>';
+      if (data.summary) html += '<br>' + escHtml(data.summary);
+    }
+    valueEl.innerHTML = html;
   } else {
     valueEl.textContent = 'n/v';
   }
 }
 
+// Betriebsart (aus PAGE_DATA, siehe web_pages.py::_start_page_html)
+const ONLINE = (window.PAGE_DATA || {}).mode === 'online';
+
 function refreshMirror() {
   const tiles = document.querySelectorAll('.mirror-tile');
   return Promise.all([
     fetch('/api/status').then(r => r.json()).catch(() => ({})),
-    fetch('/api/ha-states').then(r => r.json()).catch(() => ({})),
-    fetch('/api/external-sensors-status').then(r => r.json()).catch(() => []),
-    fetch('/api/climate-ext-status').then(r => r.json()).catch(() => ({ok: false})),
+    // Betriebsart (edition.py): online fragt HA/Extern 1/2 ab, hmi den CM4 SensorHub
+    ONLINE ? fetch('/api/ha-states').then(r => r.json()).catch(() => ({})) : Promise.resolve({}),
+    ONLINE ? fetch('/api/external-sensors-status').then(r => r.json()).catch(() => []) : Promise.resolve([]),
+    ONLINE ? fetch('/api/climate-ext-status').then(r => r.json()).catch(() => ({ok: false})) : Promise.resolve({ok: false}),
     fetch('/api/widget-snapshot').then(r => r.json()).catch(() => ({})),
-    fetch('/api/cm4-hub-status').then(r => r.json()).catch(() => ({})),
+    ONLINE ? Promise.resolve({}) : fetch('/api/cm4-hub-status').then(r => r.json()).catch(() => ({})),
   ]).then(([status, haStates, extList, climateExt, snapshot, hub]) => {
-    showHubAlarms(hub);
+    if (!ONLINE) showHubAlarms(hub);
     const air = status.air || {};
     const primaryAir = air.local;
     tiles.forEach(tile => {
@@ -153,12 +185,12 @@ function refreshMirror() {
       const valueEl = tile.querySelector('.mirror-value');
       if (!valueEl) return;
       if (type === 'climate' || type === 'air_quality') {
-        // Quelle der zusammengefassten Kacheln: internal / ext1-5 / hub1-9 / url
+        // Quelle der zusammengefassten Kacheln: internal / ext1 / ext2 / url
         const sensor = tile.dataset.sensor || 'internal';
         let reading = primaryAir;
         if (sensor === 'url') reading = climateExt;
         else if (sensor.indexOf('ext') === 0) reading = extList[parseInt(sensor.slice(3), 10) - 1];
-        else if (sensor.indexOf('hub') === 0) {
+        if (sensor.indexOf('hub') === 0) {
           const slot = parseInt(sensor.slice(3), 10);
           reading = (hub.enabled && hub.ok) ? (hub.sensors || []).find(s => s.slot === slot) : null;
         }
@@ -166,33 +198,32 @@ function refreshMirror() {
           applyClimate(valueEl, reading);
         } else {
           valueEl.textContent = (reading && reading.ok && reading.iaq_score != null) ?
-            ('IAQ-Score ' + reading.iaq_score.toFixed(0)) : 'nicht verfügbar';
+            (t('IAQ-Score') + ' ' + reading.iaq_score.toFixed(0)) : 'nicht verfügbar';
         }
-      } else if (type === 'acoustic') {
+      } else if (type === 'acoustic' || type === 'noise_level') {
         valueEl.textContent = (status.mic && status.mic.ok && status.mic.db != null) ?
           (status.mic.db.toFixed(0) + ' dB') : 'nicht verfügbar';
+      } else if (type === 'climate_ext') {
+        applyClimate(valueEl, climateExt);
       } else if (type === 'acceleration') {
         valueEl.textContent = (status.accel && status.accel.ok && status.accel.magnitude != null) ?
           (status.accel.magnitude.toFixed(2) + ' g') : 'nicht verfügbar';
-      } else if (type === 'climate_ext') {
-        applyClimate(valueEl, climateExt);
       } else if (type === 'env_sensor_mirror') {
         const quakeTxt = (status.accel && status.accel.ok) ?
-          (status.accel.quake && status.accel.quake.triggered ? ' · Erschütterung!' : ' · ruhig') : '';
-        applyClimate(valueEl, primaryAir);
-        if (valueEl.textContent !== 'nicht verfügbar') valueEl.textContent += quakeTxt;
-      } else if (type.indexOf('hub_') === 0) {
-        valueEl.textContent = hubTileText(type, hub);
+          ' · ' + t(status.accel.quake && status.accel.quake.triggered ? 'Erschütterung!' : 'ruhig') : '';
+        if (applyClimate(valueEl, primaryAir)) valueEl.textContent += quakeTxt;
       } else if (type === 'ha_entity' || type === 'ha_switch') {
-        // ha_switch ist seit Phase C (siehe HANDOFF.md) nur noch Home
-        // Assistant - Atom-Relais laufen über "relay_pair" (siehe unten).
         const state = haStates[tile.dataset.entity];
         valueEl.textContent = (state != null && state !== '') ? state : 'n/v';
+      } else if (type === 'hub_lgph' || type === 'hub_lgph_values') {
+        updateLgphTile(valueEl);
+      } else if (type.indexOf('hub_') === 0) {
+        valueEl.textContent = hubTileText(type === 'hub_hx_values' ? 'hub_hx' : type, hub);
       } else if (PAGE_DATA.snapshotTypes.indexOf(type) !== -1) {
         applySnapshot(valueEl, type, snapshot[tile.dataset.id]);
       }
-      // clock/compliments/todo/logo/relay_pair: server-seitig gerendert
-      // bzw. clientseitig per updateClocks()/updateRelayPairs() unten -
+      // clock/compliments/todo/logo: server-seitig gerendert
+      // bzw. clientseitig per updateClocks() unten -
       // hier nichts zu tun.
       // Externe Quellen (Phase A) sind namentlich nicht 1:1 einer Kachel
       // zugeordnet (eigenständig konfiguriert, unabhängig vom
@@ -218,6 +249,17 @@ function refreshMirror() {
   }).catch(() => {});
 }
 
+// log p-h-Kachel: Kurzfassung der Kennzahlen, Diagramm auf der Kälte-Seite
+function updateLgphTile(valueEl) {
+  fetch('/api/lgph').then(r => r.json()).then(d => {
+    const v = d.values || {};
+    const f = (x, n) => x == null ? '--' : Number(x).toFixed(n);
+    valueEl.innerHTML = (d.ok ? escHtml('COP ' + f(v.cop, 2) + (v.eer != null ? ' · EER ' + f(v.eer, 2) : '') + ' · q0 ' + f(v.q0, 0) + ' kJ/kg · T0 ' + f(v.t0, 1) +
+      ' °C · Tc ' + f(v.tc, 1) + ' °C') : escHtml(d.msg || 'keine Daten')) +
+      ' <a href="/kaelte">Diagramm</a>';
+  }).catch(() => { valueEl.textContent = 'nicht erreichbar'; });
+}
+
 // Server hat keine Uhrzeit fürs "clock"-Widget geliefert (siehe
 // web_server.py-Modul-Docstring) - Browser-Uhrzeit ist praktisch
 // gleichwertig und braucht keinen Abruf.
@@ -241,14 +283,14 @@ function updateRelayPairs() {
         const el = tile.querySelector('.mirror-value[data-relay="' + relay + '"]');
         if (!el) return;
         const label = el.textContent.split(':')[0];
-        if (!status.ok) { el.textContent = label + ': nicht verfügbar'; return; }
+        if (!status.ok) { el.textContent = label + ': ' + t('nicht verfügbar'); return; }
         const isOn = !!status['relay' + relay + '_state'];
-        el.textContent = label + ': ' + (isOn ? 'AN' : 'AUS');
+        el.textContent = label + ': ' + t(isOn ? 'AN' : 'AUS');
       });
     }).catch(() => {
       [1, 2].forEach(relay => {
         const el = tile.querySelector('.mirror-value[data-relay="' + relay + '"]');
-        if (el) el.textContent = el.textContent.split(':')[0] + ': nicht erreichbar';
+        if (el) el.textContent = el.textContent.split(':')[0] + ': ' + t('nicht erreichbar');
       });
     }));
   });

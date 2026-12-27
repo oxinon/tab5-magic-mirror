@@ -15,7 +15,8 @@ gegengeprüft werden. Entsprechend markierte TODO-Kommentare zeigen, wo.
 
 Benötigte Dateien auf dem Gerät (Wurzel, siehe README.md für die
 vollständige Liste inkl. sensors/ und widgets/):
-  config.py, wifi_manager.py, api_client.py, ha_client.py, web_server.py,
+  config.py, wifi_manager.py, api_client.py/ha_client.py (Betriebsart online),
+  cm4_hub.py (Betriebsart hmi), web_server.py,
   theme.py, main.py  <- diese Datei
 """
 
@@ -71,8 +72,6 @@ _early_wifi_start()
 import config
 import wifi_manager
 import web_server
-import api_client
-import ha_client
 import atom_client
 import theme
 import i18n
@@ -83,7 +82,17 @@ import net_config
 import perf
 import live_stats
 import sensor_hub
-import cm4_hub
+import layout_view
+import edition
+# Module der Betriebsart (edition.py) - der Rest bleibt ungeladen
+if edition.IS_ONLINE:
+    import api_client
+    import ha_client
+    cm4_hub = None
+else:
+    import cm4_hub
+    api_client = ha_client = None
+from widgets import screen as screen_size
 import api_data
 _boot_log("Basis-Module importiert")
 # Hintergrund-Worker EINMAL jetzt anlegen (solange der Speicher noch nicht fragmentiert ist) und
@@ -92,7 +101,6 @@ _boot_log("Basis-Module importiert")
 _boot_log("Thread-Pool: %d Worker" % fetch_worker.start_pool())
 
 from sensors.air_quality import SensorManager, LocalBME688Source, SensorReading
-from sensors.accelerometer import LocalAccelSource
 from sensors.microphone import LocalMicSource, MicReading
 from sensors.noise_bands import BandAnalyzer
 from sensors.history import TieredHistory
@@ -115,7 +123,50 @@ _boot_log("config geladen")
 # battery_task() unten regelmäßig aktualisiert, initial None/None bis der
 # erste Zyklus gelaufen ist (Web-UI zeigt dann "nicht verfügbar" statt
 # eines falschen Platzhalterwerts).
-_last_battery_info = {"percent": None, "voltage_mv": None}
+_last_battery_info = {"percent": None, "voltage_mv": None, "charging": False}
+
+# Ladestatus-Erkennung (Blitz in der Statusleiste + /system im Web-UI).
+# Auf dem Tab5 mit dieser Firmware liefert M5.Power.isCharging() den Wert
+# genau INVERTIERT (am Gerät beobachtet: ohne USB-Kabel True, mit Kabel
+# False). Darum:
+#   1. Bevorzugt die USB-Spannung (getVBUSVoltage, mV) - eindeutig, falls
+#      die Firmware einen Messwert liefert (<= 0 = "nicht unterstützt").
+#   2. Sonst isCharging(), mit CHARGE_STATUS_INVERTED korrigiert.
+# Sollte eine spätere Firmware isCharging() reparieren, hier auf False setzen.
+CHARGE_STATUS_INVERTED = True
+VBUS_PRESENT_MV = 4000
+_charge_source_logged = False
+
+
+def _read_charging():
+    """True, wenn das Tab5 gerade über USB versorgt/geladen wird."""
+    global _charge_source_logged
+    vbus = None
+    try:
+        vbus = M5.Power.getVBUSVoltage()
+    except Exception:
+        vbus = None
+    # 0 oder negativ = nicht unterstützt/kein Messwert -> isCharging() nutzen
+    if isinstance(vbus, (int, float)) and vbus > 0:
+        if not _charge_source_logged:
+            print("Ladestatus über VBUS-Spannung (%d mV)" % vbus)
+            _charge_source_logged = True
+        return vbus >= VBUS_PRESENT_MV
+    try:
+        raw = M5.Power.isCharging()
+    except Exception:
+        return False
+    if not _charge_source_logged:
+        print("Ladestatus über isCharging() = %r (invertiert: %s)" % (raw, CHARGE_STATUS_INVERTED))
+        _charge_source_logged = True
+    # M5Unified kann -1 ("unbekannt") liefern -> nie als Laden werten
+    if raw is True or raw == 1:
+        state = True
+    elif raw is False or raw == 0:
+        state = False
+    else:
+        return False
+    return (not state) if CHARGE_STATUS_INVERTED else state
 
 # Theme/Sprache aus der gespeicherten Config anwenden - MUSS vor dem Bau
 # irgendeines Widgets passieren, da theme.py/i18n.py ihre Werte (COLORS/
@@ -125,7 +176,7 @@ _last_battery_info = {"percent": None, "voltage_mv": None}
 # entfernte Settings-Screen rief es bei einer Live-Änderung auf) - eine
 # über das Web-UI (/system) gespeicherte Einstellung hätte also nie
 # gewirkt, auch nicht nach einem Neustart.
-theme.set_mode(cfg.get("theme_mode", "dark"))
+theme.set_mode(cfg.get("theme_mode", "dark"), cfg.get("theme_colors"))
 i18n.set_lang(cfg.get("language", "de"))
 
 # Für die Uhr (widgets/clock_widget.py) und den Kalender (widget_sources.py)
@@ -177,12 +228,17 @@ _sensor_i2c = None if DEBUG_DISABLE_I2C_SENSORS else i2c
 if DEBUG_DISABLE_I2C_SENSORS:
     print("DEBUG_DISABLE_I2C_SENSORS=True - Sensoren bekommen kein i2c-Objekt, siehe main.py")
 
-api = api_client.ApiClient(cfg["server"]["base_url"])
-# Siehe api_client.py::ApiClient.enabled - standardmäßig AUS
-# (config.py-Default), da kein separater Magic-Mirror-Server geplant ist.
-api.enabled = cfg["server"].get("enabled", False)
-# Messtakt des lokalen Sensors (10 s, wie die externen Sensoren) - getrennt vom
-# allgemeinen poll_interval_s (Dashboard/Online-Widgets, 20 s)
+# Betriebsart (edition.py): online = Info-Dashboard, hmi = Messwerte. Nur
+# die Teile der aktiven Betriebsart werden angelegt bzw. gestartet.
+if edition.IS_ONLINE:
+    api = api_client.ApiClient(cfg["server"]["base_url"])
+    # Siehe api_client.py::ApiClient.enabled - standardmäßig AUS
+    # (config.py-Default), da kein separater Magic-Mirror-Server geplant ist.
+    api.enabled = cfg["server"].get("enabled", False)
+else:
+    api = None
+# Messtakt des lokalen Sensors (10 s) - getrennt vom allgemeinen
+# poll_interval_s (Dashboard-Refresh/Online-Widgets, 20 s)
 LOCAL_INTERVAL_S = max(5, int(room_sensor_cfg.get("local_interval_s", room_sensor_cfg["poll_interval_s"])))
 local_air = LocalBME688Source(
     i2c=_sensor_i2c,
@@ -246,18 +302,24 @@ def _find_widget_cfg(widget_id, default):
     return default
 
 
-accel_widget_cfg = _find_widget_cfg("acceleration", {})
-accel_source = LocalAccelSource(
-    i2c=_sensor_i2c,
-    sta_tau_s=accel_widget_cfg.get("sta_tau_s", 0.5),
-    lta_tau_s=accel_widget_cfg.get("lta_tau_s", 30.0),
-    trigger_ratio=accel_widget_cfg.get("trigger_ratio", 3.0),
-    # Mindest-Amplitude in g (Widget-Feld "min_amplitude_g"): verhindert Fehlalarme in
-    # sehr ruhiger Umgebung, siehe sensors/quake_trigger.py. 0 = ausgeschaltet.
-    min_amplitude_g=accel_widget_cfg.get("min_amplitude_g", 0.02),
-)
-
-_boot_log("BME688/Beschleunigungssensor initialisiert")
+# Beschleunigung/Erschütterung (BMI270) nur in der Betriebsart "hmi"
+if edition.IS_HMI:
+    from sensors.accelerometer import LocalAccelSource
+    accel_widget_cfg = _find_widget_cfg("acceleration", {})
+    accel_source = LocalAccelSource(
+        i2c=_sensor_i2c,
+        sta_tau_s=accel_widget_cfg.get("sta_tau_s", 0.5),
+        lta_tau_s=accel_widget_cfg.get("lta_tau_s", 30.0),
+        trigger_ratio=accel_widget_cfg.get("trigger_ratio", 3.0),
+        # Mindest-Amplitude in g (Widget-Feld "min_amplitude_g"): verhindert Fehlalarme in
+        # sehr ruhiger Umgebung, siehe sensors/quake_trigger.py. 0 = ausgeschaltet.
+        min_amplitude_g=accel_widget_cfg.get("min_amplitude_g", 0.02),
+    )
+    _boot_log("BME688/Beschleunigungssensor initialisiert")
+else:
+    accel_widget_cfg = {}
+    accel_source = None
+    _boot_log("BME688 initialisiert")
 mic_cfg = cfg["microphone"]
 # "i2s=None" ist jetzt korrekt so (kein TODO mehr) - sensors/microphone.py
 # nutzt M5.Mic.begin()/record()/end() (offizielle UIFlow2-API, siehe
@@ -273,7 +335,7 @@ mic_source.bands_wanted = lambda: (dashboard_screen is not None
 # Der frühere NanoC6-Sensor-Hub-Betrieb (sensor_hub.py als Datenquelle) ist
 # entfernt (Aufräumen). sensor_hub.py liefert nur noch den nicht
 # blockierenden HTTP-Client und den Zustand für /api/data (api_data.py);
-# der CM4Stack SensorHub läuft separat über cm4_hub.py.
+# Der CM4Stack SensorHub (Betriebsart "hmi") läuft separat über cm4_hub.py.
 _noise_cfg = cfg.get("sensor_hub", {}).get("noise", {})
 try:
     mic_source.cal_offset_db = float(_noise_cfg.get("calibration_offset_db", 100.0))
@@ -294,54 +356,47 @@ history = TieredHistory(keys=HISTORY_KEYS)
 history_long = None   # früher grober 5-Minuten-Verlauf - steckt jetzt in history
 
 # ---------------------------------------------------------------------------
-MAX_EXTERNAL = 5   # wie die fünf Plätze am Core2-SensorHub
-# Bis zu 5 externe Messgeräte (NanoC6/Atom, nur lesend über /api/status)
+MAX_EXTERNAL = edition.MAX_EXTERNAL   # online: Extern 1 und Extern 2, hmi: keine
+# Bis zu 2 externe Messgeräte (NanoC6/Atom, nur lesend über /api/status)
 # - jeweils ein eigener In-RAM-Ringpuffer, analog zu `history`
 # oben, aber gefuellt von external_sensor_log_task() (siehe unten) statt
-# von local_sensor_log_task(). Nur die ersten 2 Eintraege aus der Config
-# werden beruecksichtigt, auch falls dort versehentlich mehr stehen.
+# von local_sensor_log_task(). Weitere Einträge in der Config werden
+# ignoriert. In der Betriebsart "hmi" leer (Sensoren kommen vom SensorHub).
 # ---------------------------------------------------------------------------
 external_sources_cfg = [dict(s) for s in room_sensor_cfg.get("external_sources", [])[:MAX_EXTERNAL]]
-# Immer alle 5 Plätze anlegen - so kann eine Quelle später über /sensors
+# Immer alle Plätze anlegen - so kann eine Quelle später über /sensors
 # ohne Neustart dazukommen (siehe _refresh_external_sources()).
 while len(external_sources_cfg) < MAX_EXTERNAL:
     external_sources_cfg.append({"name": "Extern %d" % (len(external_sources_cfg) + 1), "base_url": "", "enabled": False})
 external_histories = [TieredHistory(keys=HISTORY_KEYS[:4] + ("pressure_bar",)) for _ in external_sources_cfg]
-# Differenzdruck Extern 1 - Extern 2 als ROHWERT in Pa (ohne Nullabgleich
-# und Umkehrung) - das Differenzdruck-Widget wendet Nullpunkt/Umkehrung aus
-# /sensors beim Zeichnen an, ein neuer Nullabgleich wirkt damit sofort auf
-# den ganzen angezeigten Verlauf. Siehe _record_pressure_diff().
-diff_history = TieredHistory(keys=("raw_pa",))
-DIFF_MAX_SKEW_S = 120   # beide Messungen dürfen höchstens so weit auseinanderliegen
-import screens.chart_widgets as chart_widgets
-chart_widgets.diff_history = diff_history   # Differenzdruck-Verlauf für die Diagramm-Kacheln
+
+if edition.IS_ONLINE:
+    # -----------------------------------------------------------------------
+    # WLED-Lichtsteuerung (ein Widget, ALLE konfigurierten WLED-Geräte
+    # synchron, siehe config.py DEFAULTS["wled_lights"] und
+    # screens/online_widgets.py::_build_wled_light()) - nur EINMAL beim Boot
+    # eingelesen; eine Änderung der Geräteliste wirkt erst nach einem Neustart.
+    # -----------------------------------------------------------------------
+    wled_devices_cfg = cfg.get("wled_lights", {}).get("devices", [])
+
+    # -----------------------------------------------------------------------
+    # Home Assistant Client (ha_entity/ha_switch-Kacheln)
+    # -----------------------------------------------------------------------
+    ha_cfg = cfg["home_assistant"]
+    ha = ha_client.HomeAssistantClient(ha_cfg["base_url"], ha_cfg["token"])
+    # Siehe ha_client.py::HomeAssistantClient.enabled - standardmäßig AUS
+    # (config.py-Default), bis ein echter Home-Assistant-Server/MQTT-Proxy
+    # existiert. Die Licht-/Steckdosen-Schalter im Dashboard bleiben trotzdem
+    # sichtbar, zeigen nur "n/a" statt einen echten Zustand.
+    ha.enabled = ha_cfg.get("enabled", False)
+else:
+    wled_devices_cfg = []
+    ha = None
 
 # ---------------------------------------------------------------------------
-# WLED-Lichtsteuerung (Nutzerwunsch: ein Widget, ALLE konfigurierten WLED-
-# Geräte synchron, siehe config.py DEFAULTS["wled_lights"] und
-# widget_catalog.py::_build_wled_light()) - wie external_sources_cfg oben
-# nur EINMAL beim Boot eingelesen; eine Änderung der Geräteliste über das
-# Web-UI wirkt daher erst nach einem Neustart.
-# ---------------------------------------------------------------------------
-wled_devices_cfg = cfg.get("wled_lights", {}).get("devices", [])
-
-# ---------------------------------------------------------------------------
-# Home Assistant Client (Room Dashboard, siehe screens/room_dashboard.py)
-# ---------------------------------------------------------------------------
-ha_cfg = cfg["home_assistant"]
-ha = ha_client.HomeAssistantClient(ha_cfg["base_url"], ha_cfg["token"])
-# Siehe ha_client.py::HomeAssistantClient.enabled - standardmäßig AUS
-# (config.py-Default), bis ein echter Home-Assistant-Server/MQTT-Proxy
-# existiert. Die Licht-/Steckdosen-Schalter im Dashboard bleiben trotzdem
-# sichtbar, zeigen nur "n/a" statt einen echten Zustand.
-ha.enabled = ha_cfg.get("enabled", False)
-
-# ---------------------------------------------------------------------------
-# Gepairte M5Stack-Atom-2-Relais-Boards (Phase C - der
-# Nutzer hat inzwischen ZWEI unabhängige physische Boards, je 2 Relais,
-# z.B. "Schreibtisch" und "Regal") - siehe atom_client.py. Liste statt
-# einer einzelnen Instanz; Index entspricht config.json "atom_boards"[i]
-# bzw. dem "board_index"-Feld eines relay_pair-Dashboard-Widgets.
+# M5Stack-Atom-Relais-Boards (je 2 Relais, beide Betriebsarten) - siehe
+# atom_client.py. Index entspricht config.json "atom_boards"[i] bzw.
+# "board_index" einer relay_pair-Kachel. Einstellungen unter /switches.
 # ---------------------------------------------------------------------------
 atom_boards_cfg = cfg.get("atom_boards", [])
 atom_clients = [atom_client.AtomClient(board.get("base_url", "")) for board in atom_boards_cfg]
@@ -380,6 +435,10 @@ def _on_brightness_changed(percent):
         print("Helligkeit gesetzt: %d%% (Widgets.setBrightness(%d))" % (percent, level))
 
 
+# Ausrichtung beim Start (quer/hochkant) - gilt bis zum nächsten Neustart,
+# auch wenn sie im Web-UI inzwischen umgestellt wurde.
+ORIENTATION = layout_view.orientation(cfg)
+
 _boot_log("Modul-Initialisierung fertig, vor M5-Import")
 try:
     import M5
@@ -389,19 +448,30 @@ try:
 
     M5.begin()
     _boot_log("M5.begin() fertig")
-    # Querformat (1280x720), aber um 180° gedreht gegenüber dem ursprünglich
-    # bestätigten Wert 1 (Handoff Abschnitt 3). setRotation() Werte 0-3
-    # entsprechen 90°-Schritten, d.h. 180° Differenz = +2 (mod 4).
-    # 1 -> 3. Falls das Bild dadurch erneut falsch rum steht (z.B. weil
-    # das Binding rotation-Werte anders zählt als Standard-M5GFX), im REPL
-    # testweise 0/1/2/3 durchprobieren.
-    Widgets.setRotation(3)
+    # Ausrichtung (config.json "display", Web-UI: Dashboard-Editor -> Anzeige
+    # am Tab5): quer 1280x720 = setRotation(3) wie bisher, hochkant 720x1280 =
+    # setRotation(0); "flip" dreht jeweils um 180° (siehe layout_view.ROTATION).
+    # Muss VOR m5ui.init() passieren - LVGL übernimmt dabei die Bildgröße.
+    Widgets.setRotation(layout_view.rotation(cfg))
     # Gespeicherte Helligkeit direkt beim Boot anwenden (nicht erst nach
     # der ersten Slider-Bewegung im Burger-Menü) - siehe
     # _on_brightness_changed() oben für die Begründung/Fallback-Hinweise.
     _on_brightness_changed(cfg.get("brightness", 80))
     m5ui.init()
     _boot_log("m5ui.init() fertig")
+    # Tatsächliche Bildgröße von LVGL übernehmen (Raster, Statusleiste,
+    # Burger-Menü richten sich danach); Rückfall: Größe laut Ausrichtung.
+    try:
+        _disp = lv.display_get_default() if hasattr(lv, "display_get_default") else lv.disp_get_default()
+        _w, _h = _disp.get_horizontal_resolution(), _disp.get_vertical_resolution()
+    except Exception:
+        _w, _h = layout_view.SCREEN_SIZE[ORIENTATION]
+    if (_h > _w) != (ORIENTATION == layout_view.PORTRAIT):
+        # Firmware hat die Drehung nicht an LVGL weitergegeben - das Layout
+        # folgt der echten Bildgröße, damit nichts aus dem Bild ragt.
+        print("Hinweis: LVGL meldet %dx%d, eingestellt ist %s" % (_w, _h, ORIENTATION))
+    screen_size.set_size(_w, _h)
+    print("Display: %s, %dx%d" % (ORIENTATION, _w, _h))
 
     # NUR EINE m5ui.M5Page - zwei komplette 1280x720-Bildschirme
     # gleichzeitig im Speicher zu halten (jeweils mit eigenem Framebuffer)
@@ -410,7 +480,7 @@ try:
     # Page zwischen den Dashboard-Profilen umgeschaltet, genau wie beim
     # Live-Reload schon bewährt: alten Screen sauber abbauen (destroy() +
     # page.clean()), neuen Screen aufbauen. Siehe _switch_to_dashboard() unten.
-    page = m5ui.M5Page(bg_c=0x000000)
+    page = m5ui.M5Page(bg_c=theme.bg_int())   # Hintergrund des Farbschemas (/system -> Darstellung)
 
     burger_menu = BurgerMenu(
         page=page,
@@ -441,7 +511,8 @@ try:
         fresh_cfg = config.load_readonly()
         active_profile = _get_shown_dashboard_profile(fresh_cfg)
         dashboard_screen = DashboardScreen(
-            screen_config=active_profile,
+            # Hochkant: Raster 2x4/2x5 und Hochkant-Layout des Dashboards
+            screen_config=layout_view.effective_profile(active_profile, ORIENTATION),
             api_client=api,
             air_sensor_manager=air_sensor_manager,
             accel_source=accel_source,
@@ -473,6 +544,7 @@ try:
         )
         web_server.relay_set_from_partner = dashboard_screen.set_relay_state
         web_server.get_widget_snapshot = dashboard_screen.get_snapshot
+        web_server.relay_set_from_partner = dashboard_screen.set_relay_state
 
     def _switch_dashboard_profile(profile_id, persist=True):
         """Wechselt das angezeigte Dashboard-Profil und baut den Screen neu
@@ -613,15 +685,22 @@ def _do_reload():
     # nur beim set_mode()/set_lang()-Aufruf aktualisiert, nicht laufend aus
     # cfg nachgeschlagen - ein Neuaufbau VOR dieser Anwendung würde also mit
     # der alten Farbe/Sprache neu bauen).
-    theme.set_mode(cfg.get("theme_mode", "dark"))
+    theme.set_mode(cfg.get("theme_mode", "dark"), cfg.get("theme_colors"))
     i18n.set_lang(cfg.get("language", "de"))
     ntp_clock.set_general(cfg.get("general", {}))
+    try:
+        # die Page selbst wird nicht neu erzeugt -> ihren Hintergrund nachziehen
+        page.set_style_bg_color(lv.color_hex(theme.bg_int()), 0)
+    except Exception as e:
+        print("Theme: Page-Hintergrund nicht gesetzt:", e)
 
     # Backend-"enabled"-Flags neu ziehen, falls sich das gerade über
     # /system oder /atom/save geändert hat.
-    api.enabled = cfg["server"].get("enabled", False)
-    api.base_url = cfg["server"].get("base_url", api.base_url).rstrip("/")
-    ha.enabled = cfg["home_assistant"].get("enabled", False)
+    if api is not None:
+        api.enabled = cfg["server"].get("enabled", False)
+        api.base_url = cfg["server"].get("base_url", api.base_url).rstrip("/")
+    if ha is not None:
+        ha.enabled = cfg["home_assistant"].get("enabled", False)
     for _client, _board_cfg in zip(atom_clients, cfg.get("atom_boards", [])):
         _client.enabled = _board_cfg.get("enabled", False)
         _client.base_url = _board_cfg.get("base_url", _client.base_url).rstrip("/")
@@ -974,10 +1053,9 @@ def _system_for_api():
         wifi["lan"] = {"state": lan.get("state"), "ip": lan.get("ip")}
     power = {"battery_pct": _last_battery_info.get("percent"),
              "battery_mv": _last_battery_info.get("voltage_mv")}
-    try:
-        power["charging"] = bool(M5.Power.isCharging())
-    except Exception:
-        pass
+    # Gleicher Wert wie der Blitz am Display (vorher eigener isCharging()-
+    # Aufruf: bool(-1) == True und ohne die Tab5-Invertierung).
+    power["charging"] = bool(_last_battery_info.get("charging"))
     synced = ntp_clock.is_synced()
     return {"booting": _hub_booting,
             "uptime_s": time.ticks_diff(time.ticks_ms(), _boot_t0) // 1000,
@@ -1018,11 +1096,8 @@ async def accel_task():
 
 
 # ---------------------------------------------------------------------------
-# Task: Beschleunigungs-Widget-Anzeige, eigener ~1s-Takt (siehe
-# screens/dashboard.py::update_acceleration()-Docstring für die
-# Begründung) - unabhängig vom 20Hz-Sensor-Takt (accel_task() oben, für
-# eine genaue STA/LTA-Berechnung) UND vom trägen poll_interval_s-Takt der
-# übrigen Widgets (dashboard_refresh_task() unten).
+# Task: Lärmpegel-Widget, eigener ~1s-Takt - unabhängig vom trägen
+# poll_interval_s-Takt der übrigen Widgets (dashboard_refresh_task() unten).
 # ---------------------------------------------------------------------------
 async def noise_level_task():
     """Lärmpegel-Widget (siehe dashboard.py::_build_noise_level()) im
@@ -1055,25 +1130,13 @@ async def noise_level_task():
         await asyncio.sleep_ms(max(200, interval_s * 1000 - spent))
 
 
-async def accel_display_task():
-    while True:
-        if dashboard_screen is not None:
-            try:
-                perf.timed("Beschleunigung zeichnen", dashboard_screen.update_acceleration, _latest_accel_reading)
-            except Exception as e:
-                print("Fehler in accel_display_task() (Zyklus übersprungen):", e)
-        await asyncio.sleep(1)
-
-
 # ---------------------------------------------------------------------------
-# Task: Computer-Status-Widget (CPU/GPU eines PCs im lokalen Netz), eigener
-# 3s-Takt - der normale Online-Widget-Mechanismus (WidgetCatalogScreen.
-# refresh(), siehe screens/widget_catalog.py) läuft nur alle poll_interval_s
-# (20s), das lässt sich über FETCH_INTERVAL_S nicht auf 3s herunterdrehen.
-# Gleiches Prinzip wie bei der Beschleunigung (accel_display_task oben) -
-# eigener, entkoppelter Takt für genau EIN zeitkritisches Widget, statt den
-# Grundtakt für alle anderen (deutlich weniger dringenden) Widgets
-# mitzuziehen.
+# Task (Betriebsart "online"): Computer-Status-Widget (CPU/GPU eines PCs im
+# lokalen Netz), eigener 3s-Takt - der normale Online-Widget-Mechanismus
+# (WidgetCatalogScreen.refresh(), siehe screens/widget_catalog.py) läuft nur
+# alle poll_interval_s (20s), das lässt sich über FETCH_INTERVAL_S nicht auf
+# 3s herunterdrehen. Gleiches Prinzip wie beim Lärmpegel (noise_level_task
+# oben) - eigener, entkoppelter Takt für genau EIN zeitkritisches Widget.
 # ---------------------------------------------------------------------------
 async def pc_status_task():
     while True:
@@ -1086,7 +1149,24 @@ async def pc_status_task():
 
 
 # ---------------------------------------------------------------------------
-# Task: Ergebnisse der Hintergrund-Abfragen (Home Assistant/Atom-Relais) alle
+# Task (Betriebsart "hmi"): Beschleunigungs-Widget-Anzeige, eigener ~1s-Takt
+# (siehe screens/dashboard.py::update_acceleration()-Docstring für die
+# Begründung) - unabhängig vom 20Hz-Sensor-Takt (accel_task() oben, für
+# eine genaue STA/LTA-Berechnung) UND vom trägen poll_interval_s-Takt der
+# übrigen Widgets (dashboard_refresh_task() unten).
+# ---------------------------------------------------------------------------
+async def accel_display_task():
+    while True:
+        if dashboard_screen is not None:
+            try:
+                perf.timed("Beschleunigung zeichnen", dashboard_screen.update_acceleration, _latest_accel_reading)
+            except Exception as e:
+                print("Fehler in accel_display_task() (Zyklus übersprungen):", e)
+        await asyncio.sleep(1)
+
+
+# ---------------------------------------------------------------------------
+# Task: Ergebnisse der Hintergrund-Abfragen (Home Assistant) alle
 # 2s im Hauptthread auf die Widgets anwenden - der eigentliche Netzwerkzugriff
 # laeuft im Hintergrund-Thread (fetch_worker.submit_cached), dieser Task
 # blockiert nie. Siehe screens/dashboard.py::poll_network_state().
@@ -1188,6 +1268,7 @@ async def local_sensor_log_task():
     (siehe main() unten). Ergebnis: der Verlaufspuffer (history) fror
     ein, sobald man länger auf dem Sensor-Dashboard blieb - "nur einmal
     aktualisiert, danach keine neuen Werte". Genau das gleiche Prinzip
+    wie bei den externen Quellen (external_sensor_log_task()).
     wie schon bei accel_task() für die Beschleunigung.
 
     dashboard_refresh_task() unten nutzt die hier zwischengespeicherten
@@ -1374,52 +1455,6 @@ def _api_sensors():
     return out
 
 
-def _record_pressure_diff():
-    """Neuen Differenzdruck-Rohwert (Extern 1 - Extern 2, Pa) aufzeichnen,
-    sobald beide Quellen einen aktuellen Luftdruck haben."""
-    if len(external_histories) < 2:
-        return
-    a = external_histories[0].latest()
-    b = external_histories[1].latest()
-    if not a or not b:
-        return
-    pa, pb = a[1].get("pressure_hpa"), b[1].get("pressure_hpa")
-    if pa is None or pb is None:
-        return
-    now = time.time()
-    if abs(a[0] - b[0]) > DIFF_MAX_SKEW_S or now - max(a[0], b[0]) > DIFF_MAX_SKEW_S:
-        return
-    last = diff_history.latest()
-    if last is not None and last[0] >= max(a[0], b[0]):
-        return   # dieses Messwertpaar ist schon eingetragen
-    raw_pa = round((pa - pb) * 100.0, 2)
-    diff_history.add({"raw_pa": raw_pa}, ts=max(a[0], b[0]))
-    info = _pressure_diff_info()
-    if info.get("ok"):
-        live_stats.stats("dp_pa", sensor_hub.window_s()).add(info["dp_pa"])   # /api/data diff.window
-
-
-def _pressure_diff_info():
-    """Aktueller Differenzdruck für /sensors (Nullabgleich): letzter Rohwert
-    aus diff_history plus Umkehrung/Nullpunkt aus der Konfiguration."""
-    dc = (config.load_readonly().get("sensor_hub", {}) or {}).get("diff", {}) or {}
-    try:
-        zero = float(dc.get("zero_offset_pa") or 0.0)
-    except (TypeError, ValueError):
-        zero = 0.0
-    invert = bool(dc.get("invert"))
-    info = {"zero_offset_pa": zero, "invert": invert}
-    last = diff_history.latest()
-    if last is None or time.time() - last[0] > 3 * DIFF_MAX_SKEW_S:
-        info.update({"ok": False, "msg": "Keine aktuellen Luftdruck-Werte von Extern 1 und Extern 2"})
-        return info
-    raw = last[1].get("raw_pa")
-    signed = -raw if invert else raw
-    info.update({"ok": True, "raw_pa": raw, "signed_raw_pa": round(signed, 2),
-                 "dp_pa": round(signed - zero, 1), "age_s": int(time.time() - last[0])})
-    return info
-
-
 async def external_sensor_log_task():
     """Fragt bis zu 2 externe Core2-MiniDash-BME688-Sensoren (Phase A)
     im Hintergrund-Thread ab (fetch_worker.py, wie die
@@ -1451,7 +1486,6 @@ async def external_sensor_log_task():
                     external_histories[idx].add(values)
 
         if ext_results:
-            _record_pressure_diff()
             _push_sensor_display()  # Extern-1/2-Kacheln sofort aktualisieren
             if _ext_api_fresh[0]:
                 _ext_api_fresh[0] = False
@@ -1609,12 +1643,9 @@ async def _status_bar_update():
         except Exception as e:
             print("M5.Power.getBatteryVoltage() fehlgeschlagen:", e)
             battery_voltage_mv = None
-        # Ladesymbol: wurde bisher nie gesetzt (charging nie uebergeben). isCharging()
-        # kann in M5Unified auch -1 ("unbekannt") liefern -> nur 1/True zaehlt.
-        try:
-            charging = M5.Power.isCharging() == 1
-        except Exception:
-            charging = False
+        # Ladesymbol - Erkennung siehe _read_charging() (isCharging() ist
+        # auf dem Tab5 invertiert, bevorzugt wird die VBUS-Spannung).
+        charging = _read_charging()
         status_bar.set_battery(battery_level, charging=charging, voltage_mv=battery_voltage_mv)
         # Für die Web-UI (/system, siehe web_server.py::get_battery_info)
         # - global statt eines Rückgabewerts, da dieser Task in einer
@@ -1636,13 +1667,34 @@ def _get_full_state():
     if primary is None:
         primary = SensorReading(source="local", ok=False, msg="noch keine Messung")
     result = {"air": {"local": primary.to_json()}}
-    result["accel"] = (_latest_accel_reading or accel_source.read()).to_json()
+    if accel_source is not None:     # Betriebsart "hmi"
+        result["accel"] = (_latest_accel_reading or accel_source.read()).to_json()
     result["mic"] = (_latest_mic_reading or MicReading(ok=False, msg="noch keine Messung")).to_json()
     return result
 
 
 web_server.get_state = _get_full_state
-web_server.get_ha_states = ha.get_states
+web_server.get_ha_states = ha.get_states if ha is not None else None
+
+
+def _atom_get_status(board_index):
+    """Fuer web_server.py::/api/atom-status/<board_index>."""
+    if 0 <= board_index < len(atom_clients):
+        return atom_clients[board_index].get_status()
+    return {"ok": False, "msg": "Unbekanntes Atom-Board (Index %d)" % board_index}
+
+
+def _atom_toggle(board_index, relay_id):
+    """Fuer web_server.py::/api/atom-toggle/<board_index>/<relay_id>."""
+    if 0 <= board_index < len(atom_clients):
+        return atom_clients[board_index].toggle(relay_id)
+    return {"ok": False, "msg": "Unbekanntes Atom-Board (Index %d)" % board_index}
+
+
+web_server.atom_get_status = _atom_get_status
+web_server.atom_toggle = _atom_toggle
+# Zuordnung eines eingehenden /api/sync zum Board ueber die Quell-IP
+web_server.get_atom_boards_cfg = lambda: config.load().get("atom_boards", [])
 # Sicherer Default, bis _build_dashboard_screen() weiter unten das echte
 # dashboard_screen.get_snapshot() verdrahtet (z.B. falls die erste
 # Web-Anfrage zufällig zwischen Boot und erstem Dashboard-Aufbau kommt).
@@ -1766,7 +1818,7 @@ def _get_api_all():
             "last_6h": _summarize_rows(hist._buf, 21600, _SUMMARY_KEYS[:4]),
         }
 
-    # Relais: nur der zuletzt im Hintergrund gelesene Zustand (kein Abruf)
+    # Atom-Relais: nur der zuletzt im Hintergrund gelesene Zustand (kein Abruf)
     relays = []
     for idx, board_cfg in enumerate(config.load_readonly().get("atom_boards", [])):
         status, _seq = fetch_worker.bg_get("atom_status:%d" % idx)
@@ -1792,14 +1844,15 @@ def _get_api_all():
     return {
         "timestamp": int(now),
         "local_time": _local_time_str(now),
-        "device": "M5Stack Tab5 Dashboard",
+        "device": "M5Stack Tab5 - %s" % edition.TITLE,
         "sensors": {
-            "local": state,                               # interner BME688, Mikrofon, Beschleunigung
-            "external": _get_external_sensors_state(),    # Extern 1/2 (letzter Wert)
+            "local": state,                               # interner BME688, Mikrofon (hmi: Beschleunigung)
+            "external": _get_external_sensors_state(),    # online: Extern 1/2 (letzter Wert)
+            "hub": cm4_hub.status_for_api() if cm4_hub is not None else None,   # hmi: CM4 SensorHub
         },
         "history_summary": history_summary,
         "widgets": widgets,                               # zuletzt geladene Daten der Online-Widgets
-        "relays": relays,
+        "relays": relays,                                 # Atom-Relais-Boards
         "system": {
             "active_dashboard": active_profile.get("name"),
             "mem_free": gc.mem_free(),
@@ -1826,8 +1879,11 @@ def _get_api_all():
                                 "change = aktueller minus ältester Wert (positiv = gestiegen). "
                                 "Nur RAM, max. 6 h: jeder Messwert der letzten Stunde (10-s-Takt), ältere Werte als 3-Minuten-Mittel."),
             "external": ("Extern 1/2 sind weitere BME688-Sensoren (NanoC6) in anderen Räumen - "
-                         "Rohdaten im Core2-Format unter /api/data."),
-            "widgets": "Rohdaten der Dashboard-Widgets (Wetter, News, Warnungen/NINA, Kalender, ...), Stand des letzten Abrufs.",
+                         "Rohdaten im Core2-Format unter /api/data (Betriebsart online)."),
+            "hub": ("CM4Stack SensorHub: BME688-Slots, Differenzdruck, Lärm, Erschütterung, "
+                    "Kälteanlage und Energie (letzte Abfrage, siehe /sensors; Betriebsart hmi)."),
+            "widgets": "Rohdaten der Dashboard-Widgets (Wetter, KI-Widgets; online auch News, Warnungen/NINA, "
+                       "Kalender, ...), Stand des letzten Abrufs.",
         },
     }
 
@@ -1868,15 +1924,17 @@ web_server.cfg_save = config.save
 web_server.cfg_flush_pending = config.flush_pending
 web_server.get_mem_free = gc.mem_free
 web_server.get_load_info = lambda: _load_info
+web_server.get_orientation = lambda: ORIENTATION   # laufende Ausrichtung (Editor, Startseite)
 web_server.net_config = net_config
 web_server.perf = perf
 sensor_hub.cfg_load = config.load_readonly
 sensor_hub.get_own_ip = net_config.sensor_net_ip
 sensor_hub.get_station_count = net_config.ap_station_count
-# CM4Stack SensorHub (zusätzliche Datenquelle, siehe cm4_hub.py) - nach jeder
+# CM4Stack SensorHub (Betriebsart "hmi", siehe cm4_hub.py) - nach jeder
 # Abfragerunde die Hub-Kacheln des sichtbaren Dashboards neu zeichnen.
 # Diagramme/Gauges lesen den Hub-Verlauf selbst in ihrem eigenen Takt.
-cm4_hub.cfg_load = config.load_readonly
+if cm4_hub is not None:
+    cm4_hub.cfg_load = config.load_readonly
 
 
 def _on_cm4_hub_update():
@@ -1892,7 +1950,7 @@ def _show_hub_alarms():
     es nach einem Dashboard-Wechsel sofort wieder da ist)."""
     screen = globals().get("dashboard_screen")
     bar = getattr(screen, "status_bar", None) if screen is not None else None
-    if bar is None or not hasattr(bar, "set_alarm"):
+    if bar is None or not hasattr(bar, "set_alarm") or cm4_hub is None:
         return
     alarms = cm4_hub.STATE.get("alarms") or []
     bar.set_alarm(len(alarms), any(a.get("level") == "crit" for a in alarms))
@@ -1908,20 +1966,22 @@ def _on_cm4_hub_alarm(new_alarms, settings):
         asyncio.create_task(_play_alarm({"alarm_beep": True}))
 
 
-cm4_hub.on_update = _on_cm4_hub_update
-cm4_hub.on_alarm = _on_cm4_hub_alarm
+if cm4_hub is not None:
+    cm4_hub.on_update = _on_cm4_hub_update
+    cm4_hub.on_alarm = _on_cm4_hub_alarm
 web_server.cm4_hub = cm4_hub
 api_data.get_noise = lambda: _noise_api
-api_data.get_motion = _motion_for_api
+# Beschleunigung gibt es nur in der Betriebsart "hmi"
+api_data.get_motion = _motion_for_api if edition.IS_HMI else (lambda: {"enabled": False})
 api_data.get_system = _system_for_api
 api_data.unix_time = _unix_time
-# /api/data liefert Extern 1/2 aus den normalen externen Quellen
-api_data.get_sensors = _api_sensors
+# /api/data: online liefert Extern 1/2 aus den normalen externen Quellen,
+# hmi keine (Sensoren kommen vom SensorHub)
+api_data.get_sensors = _api_sensors if edition.IS_ONLINE else (lambda: [])
 web_server.api_data = api_data
 web_server.sensor_hub = sensor_hub
 web_server.reset_noise_peak = reset_noise_peak
 web_server.get_noise = lambda: _noise_api
-web_server.get_pressure_diff = lambda: _pressure_diff_info()
 web_server.get_mic_source = lambda: mic_source
 web_server.get_battery_info = lambda: _last_battery_info
 # Push-Updates vom gepairten Atom-Relais-Board (siehe atom_client.py-
@@ -2004,8 +2064,9 @@ def _apply_network_available(available):
     global _network_available
     _network_available = bool(available)
     fetch_worker.set_network_ready(available)
-    api.network_available = available
-    ha.network_available = available
+    for _client in (api, ha):              # nur Betriebsart "online"
+        if _client is not None:
+            _client.network_available = available
     for _client in atom_clients:
         _client.network_available = available
 
@@ -2151,8 +2212,8 @@ async def boot_network_task():
             print("NTP-Zeitsync fehlgeschlagen - Uhr zeigt evtl. falsche Zeit.")
         _boot_log("ntp_clock.sync() fertig")
     else:
-        print("Kein Heimnetz (AP-/Setup-Modus) - Magic-Mirror-Server- und "
-              "Home-Assistant-Aufrufe sind deaktiviert, bis eine echte WLAN-Verbindung steht.")
+        print("Kein Heimnetz (AP-/Setup-Modus) - Online-Abrufe (Wetter, News, Home Assistant ...) "
+              "sind deaktiviert, bis eine echte WLAN-Verbindung steht.")
     if cfg["web_ui"]["enabled"]:
         asyncio.create_task(_supervised("web_server", web_server.run, cfg["web_ui"]["port"]))
     fetch_worker.set_network_ready(available)  # im AP-Modus bleibt es gesperrt (bis der Watchdog das Heimnetz findet)
@@ -2187,13 +2248,17 @@ async def main():
 
     if DEBUG_DISABLE_WIFI and cfg["web_ui"]["enabled"]:
         asyncio.create_task(_supervised("web_server", web_server.run, cfg["web_ui"]["port"]))
-    asyncio.create_task(_supervised("accel_task", accel_task))
-    asyncio.create_task(_supervised("accel_display_task", accel_display_task))
+    # Tasks der Betriebsart (edition.py): hmi = Erschütterung, online = PC-Status, Extern 1/2
+    if accel_source is not None:
+        asyncio.create_task(_supervised("accel_task", accel_task))
+        asyncio.create_task(_supervised("accel_display_task", accel_display_task))
     asyncio.create_task(_supervised("noise_level_task", noise_level_task))
-    asyncio.create_task(_supervised("pc_status_task", pc_status_task))
+    if edition.IS_ONLINE:
+        asyncio.create_task(_supervised("pc_status_task", pc_status_task))
     asyncio.create_task(_supervised("network_state_task", network_state_task))
     asyncio.create_task(_supervised("local_sensor_log_task", local_sensor_log_task))
-    asyncio.create_task(_supervised("external_sensor_log_task", external_sensor_log_task))
+    if MAX_EXTERNAL:
+        asyncio.create_task(_supervised("external_sensor_log_task", external_sensor_log_task))
     asyncio.create_task(_supervised("config_save_debounce_task", config_save_debounce_task))
     asyncio.create_task(_supervised("dashboard_refresh_task", dashboard_refresh_task))
     asyncio.create_task(_supervised("reload_watcher_task", reload_watcher_task))
@@ -2203,7 +2268,8 @@ async def main():
     # LAN-Modul (W5500/PoE) - beendet sich sofort, wenn in /system nicht aktiviert
     asyncio.create_task(_supervised("lan_task", net_config.lan_task, config.load_readonly))
     # CM4Stack SensorHub - läuft immer, wartet still, solange er aus ist
-    asyncio.create_task(_supervised("cm4_hub", cm4_hub.run))
+    if cm4_hub is not None:
+        asyncio.create_task(_supervised("cm4_hub", cm4_hub.run))
     asyncio.create_task(_supervised("status_bar_task", status_bar_task, "unknown"))
     if not DEBUG_DISABLE_WIFI:
         asyncio.create_task(_supervised("wifi_watchdog_task", wifi_watchdog_task))

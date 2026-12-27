@@ -78,7 +78,7 @@ function connectWifi() {
 }
 
 function startAp() {
-  if (!confirm('Wirklich in den Access-Point-Modus wechseln? Das Gerät ist danach nur noch über das WLAN "Tab5-Setup" erreichbar.')) return;
+  if (!confirm(t('Wirklich in den Access-Point-Modus wechseln? Das Gerät ist danach nur noch über das WLAN "Tab5-Setup" erreichbar.'))) return;
   document.getElementById('ap-status').textContent = 'Wechsle in Access-Point-Modus...';
   fetch('/wifi/ap', {method: 'POST'}).then(r => r.json()).then(() => {
     updateWifiStatus();
@@ -88,15 +88,62 @@ function startAp() {
   });
 }
 
+// ---- Farbschema des Tab5 (theme.py): Vorlagen + eigene Farben ----
+const THEME = JSON.parse(document.getElementById('theme-grid').dataset.theme || '{}');
+const AUTO_SHARE = {fg_dim: 0x8b / 0xee, fg_faint: 0x52 / 0xee};
+
+function themeMix(a, b, t) {
+  const p = h => [1, 3, 5].map(i => parseInt(h.substr(i, 2), 16));
+  const x = p(a), y = p(b);
+  return '#' + x.map((v, i) => Math.round(v + (y[i] - v) * t).toString(16).padStart(2, '0')).join('');
+}
+function themeBuild() {
+  document.getElementById('theme-grid').innerHTML = (THEME.roles || []).map(r =>
+    '<div class="tc"><input type="color" id="tc-' + r[0] + '" oninput="themeCustom()">' +
+    '<div class="tl">' + escHtml(r[1]) + '<small>' + escHtml(r[2]) + '</small>' + (AUTO_SHARE[r[0]] ?
+      '<label class="tauto"><input type="checkbox" id="tc-' + r[0] + '-auto" onchange="themeCustom()"> auto</label>' : '') +
+    '</div></div>').join('');
+}
+function themeAuto() {
+  Object.keys(AUTO_SHARE).forEach(k => {
+    const auto = document.getElementById('tc-' + k + '-auto').checked;
+    const el = document.getElementById('tc-' + k);
+    el.disabled = auto;
+    if (auto) el.value = themeMix(document.getElementById('tc-bg').value, document.getElementById('tc-fg').value, AUTO_SHARE[k]);
+  });
+}
+function themeFill(pal, autoEmpty) {
+  (THEME.roles || []).forEach(r => {
+    const v = pal[r[0]] || '';
+    if (AUTO_SHARE[r[0]]) document.getElementById('tc-' + r[0] + '-auto').checked = autoEmpty && !v;
+    if (v) document.getElementById('tc-' + r[0]).value = v;
+  });
+  themeAuto();
+}
+function themePreset() {
+  const m = document.getElementById('theme-select').value;
+  if (m === 'custom') themeFill(THEME.custom || {}, true);
+  else themeFill((THEME.presets || {})[m] || {}, false);
+}
+function themeCustom() { document.getElementById('theme-select').value = 'custom'; themeAuto(); }
+themeBuild();
+themePreset();
+
 function saveSystemSettings() {
   const theme = document.getElementById('theme-select').value;
   const lang = document.getElementById('lang-select').value;
+  let body = 'theme_mode=' + encodeURIComponent(theme) + '&language=' + encodeURIComponent(lang);
+  if (theme === 'custom') {
+    (THEME.roles || []).forEach(r => {
+      const auto = AUTO_SHARE[r[0]] && document.getElementById('tc-' + r[0] + '-auto').checked;
+      body += '&c_' + r[0] + '=' + encodeURIComponent(auto ? '' : document.getElementById('tc-' + r[0]).value);
+    });
+  }
   fetch('/system/save', {
-    method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-    body: 'theme_mode=' + encodeURIComponent(theme) + '&language=' + encodeURIComponent(lang),
-  }).then(r => r.json()).then(() => {
-    document.getElementById('system-save-status').textContent =
-      'Gespeichert um ' + new Date().toLocaleTimeString() + ' - wirkt innerhalb ca. 1s ohne Neustart.';
+    method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: body,
+  }).then(r => r.json()).then(res => {
+    document.getElementById('system-save-status').textContent = res.ok === false ? res.msg :
+      t('Gespeichert um {t} - wirkt innerhalb ca. 1s ohne Neustart.', {t: new Date().toLocaleTimeString(LOCALE)});
   }).catch(() => {
     document.getElementById('system-save-status').textContent = 'Gerät nicht erreichbar.';
   });
@@ -108,7 +155,7 @@ function saveWebPassword() {
   const pw2 = document.getElementById('web-password2').value;
   if (pw !== pw2) { status.textContent = 'Die Passwörter stimmen nicht überein.'; return; }
   if (pw !== '' && pw.length < 8) { status.textContent = 'Mindestens 8 Zeichen.'; return; }
-  if (pw === '' && !confirm('Passwortschutz wirklich ausschalten? Danach hat jeder im Netzwerk Zugriff.')) return;
+  if (pw === '' && !confirm(t('Passwortschutz wirklich ausschalten? Danach hat jeder im Netzwerk Zugriff.'))) return;
   fetch('/system/web-password', {
     method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
     body: 'password=' + encodeURIComponent(pw) + '&confirm=' + encodeURIComponent(pw2),
@@ -133,7 +180,7 @@ function saveWledDevices() {
     method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: body,
   }).then(r => r.json()).then(() => {
     document.getElementById('wled-save-status').textContent =
-      'Gespeichert um ' + new Date().toLocaleTimeString() + ' - wirkt erst nach einem Neustart.';
+      t('Gespeichert um {t} - wirkt erst nach einem Neustart.', {t: new Date().toLocaleTimeString(LOCALE)});
   }).catch(() => {
     document.getElementById('wled-save-status').textContent = 'Gerät nicht erreichbar.';
   });
@@ -143,3 +190,20 @@ updateWifiStatus();
 pollEvery(updateWifiStatus, 8000);
 updateSystemInfo();
 pollEvery(updateSystemInfo, 15000);
+
+// Betriebsart umschalten (online / hmi) - speichert und startet das Tab5 neu
+function saveMode() {
+  var sel = document.getElementById('mode-select');
+  var status = document.getElementById('mode-save-status');
+  status.textContent = 'Speichere...';
+  fetch('/system/mode', {
+    method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+    body: 'mode=' + encodeURIComponent(sel.value),
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (!d.ok) { status.textContent = d.msg || 'Fehler beim Umschalten.'; return; }
+    if (!d.reboot) { status.textContent = d.msg || 'Läuft schon.'; return; }
+    status.textContent = 'Umgeschaltet - das Tab5 startet neu, die Seite lädt in ca. 40 s neu.';
+    setTimeout(function () { location.reload(); }, 40000);
+  }).catch(function () { status.textContent = 'Gerät nicht erreichbar.'; });
+}
+

@@ -1,6 +1,6 @@
 # Architektur
 
-Diese Datei erklärt, **wie** das tab5-dash-Projekt intern funktioniert:
+Diese Datei erklärt, **wie** das Projekt tab5-dash intern funktioniert:
 welche Datei wofür zuständig ist, wie Daten vom Sensor bis auf den Bildschirm
 bzw. in den Browser fließen, welche Threads/Tasks es gibt und warum manche
 Entscheidungen so getroffen wurden, wie sie getroffen wurden. Sie richtet sich
@@ -14,13 +14,80 @@ ist maßgeblich.
 
 ---
 
+## 0. Betriebsarten: online und hmi (`edition.py`)
+
+Ein Projekt, zwei Betriebsarten. Früher waren das die getrennten Projekte
+tab5-online und tab5-hmi (beide aus tab5-dash abgespalten, damit das Tab5
+nicht alles gleichzeitig laden muss). Jetzt ist es wieder ein Projekt, aber
+**geladen wird nur die aktive Betriebsart**:
+
+| | online | hmi |
+|---|---|---|
+| Kacheln | News, Kalender, Krypto, Aktien, Zitat, Warnungen, Außenluft, Elbe-Pegel, EWS, DEFCON, PC-/Server-Status, Home Assistant, WLED, Komplimente, Notizen/To-do | CM4-SensorHub-Kacheln, log p-h, h,x, Erschütterung (BMI270), Balken-/Liniendiagramm, Gauge, Differenzdruck |
+| Sensorquellen | Tab5, Extern 1/2, anderes Gerät (`url`) | Tab5, SensorHub-Slots `hub1..hub9` |
+| Module | `api_client`, `ha_client`, `widget_sources_online`, `screens/online_widgets` | `cm4_hub`, `lgph`, `hx_chart`, `screens/chart_widgets`, `lgph_widget`, `hx_widget` |
+| Tasks | `pc_status_task`, `external_sensor_log_task` | `accel_task`, `accel_display_task`, `cm4_hub` |
+| Web-Seite | `/notes` | `/kaelte` |
+
+Gemeinsam: Uhr, Wetter, Logo, KI-Widgets (dc-monitor), Klima/Luftqualität/
+Akustik/Equalizer/Lärmpegel/Umweltstation, Atom-Schalter und alles andere
+(WLAN, Display, Web-UI, Theme, Burger-Menü).
+
+**Festlegen beim Start.** `edition.py` liest beim Import `config.json`
+(`"mode"`) selbst - `config.py` importiert `edition`, nicht umgekehrt - und
+setzt `NAME`, `IS_ONLINE`, `IS_HMI`, `WIDGET_TYPES`, `TILE_SOURCES`,
+`MAX_EXTERNAL`. Fehlt `"mode"` (Config aus tab5-online/-hmi), wird die
+Betriebsart an den Kacheln erraten (`guess_mode`), ein eingerichteter
+SensorHub zählt für hmi; ein neues Gerät startet in hmi. Tests setzen die
+Betriebsart mit der Umgebungsvariable `TAB5_MODE`.
+
+**Nur das Nötige laden.**
+- `screens/dashboard.py` wählt seine Basisklasse nach Betriebsart:
+  `DashboardScreen(_ModeMixin, WidgetCatalogScreen)` mit
+  `_ModeMixin = (LgphMixin, HxMixin, ChartWidgetsMixin)` in hmi bzw.
+  `OnlineWidgetsMixin` in online. `widget_catalog.py` enthält nur die
+  gemeinsamen Kacheln.
+- `widget_sources.py` enthält Wetter und KI-Widgets; nur in online holt es
+  `widget_sources_online` dazu und übernimmt dessen Namen (`globals()`), so
+  dass Aufrufer weiter `widget_sources.fetch_news(...)` schreiben.
+- `main.py` importiert `api_client`/`ha_client` bzw. `cm4_hub` nur in der
+  passenden Betriebsart (sonst `None`) und startet nur deren Tasks.
+- `web_pages.py` lädt `lgph` erst, wenn eine log-p-h-Kachel bearbeitet wird.
+  Editor-Menü, Kategorien und Quellen-Auswahl filtert es über
+  `edition.WIDGET_TYPES` / `TILE_SOURCES`; Navigation (Notizen/Kälte) und die
+  Live-Teile der Sensor-Seite kommen aus Platzhaltern (`__MODE_NAV__`,
+  `__SENSORS_*_MODE__`). `start.js`/`sensors.js` fragen nur die Endpunkte der
+  aktiven Betriebsart ab (`PAGE_DATA.mode`).
+
+**Umschalten.** `/system` → "Betriebsart" schickt `POST /system/mode`;
+`config.switch_mode(cfg, neu)` parkt `cfg["screens"]` unter
+`cfg["parked_screens"][alt]` und holt `parked_screens[neu]` zurück (beim
+ersten Mal `config.default_screens(neu)`, in beiden Betriebsarten 4
+Dashboards, `config.MAX_DASHBOARDS`). Danach speichern und Neustart.
+`cfg["screens"]` enthält also immer nur die Dashboards der aktiven
+Betriebsart - der übrige Code muss von den geparkten nichts wissen.
+Beim Laden entfernt `config._drop_foreign_widgets()` Kacheln anderer
+Betriebsarten nur aus `screens`, nie aus `parked_screens`.
+Die Einstellungs-Abschnitte beider Betriebsarten (`cm4_hub`,
+`home_assistant`, `wled_lights`, `external_sources`, `server` ...) bleiben
+in derselben `config.json` erhalten.
+
+**Tests.** `tests/run_tests.py` startet die Suite je Betriebsart in einem
+eigenen Prozess. Tests nur für eine Betriebsart rufen
+`_helpers.require_mode("online"|"hmi")` auf und werden in der anderen
+übersprungen; `*_online.py` sind die Gegenstücke der Online-Seite.
+`test_mode.py` prüft Erkennung, Umschalten (Hin und Zurück ohne Verlust)
+und dass die Module der anderen Betriebsart nicht geladen werden.
+
+---
+
 ## 1. Der große Überblick
 
 Das Programm ist eine **einzige MicroPython-Anwendung**, die auf dem Tab5
 (ESP32-P4) läuft und zwei Gesichter hat:
 
 1. **Auf dem Bildschirm**: ein Vollbild-LVGL-Dashboard mit frei
-   konfigurierbaren Kacheln (Uhr, Wetter, Sensoren, Diagramme, ...), in bis zu
+   konfigurierbaren Kacheln (SensorHub, Sensoren, Diagramme, Gauges, ...), in bis zu
    vier Profilen ("Dashboard 1-4").
 2. **Im Browser**: ein Web-UI auf demselben Gerät, über das man diese
    Dashboards einrichtet, Sensoren konfiguriert, WLAN einstellt usw., plus
@@ -39,7 +106,7 @@ main.py  ───────────────────────�
    ├─ LVGL-Dashboard (Kacheln, Touch, Burger-Menü)     ┐
    ├─ web_server.run()  (HTTP-Server, uasyncio)        │  EIN Thread,
    ├─ lokaler Sensor-Log-Task (20s)                     │  EINE
-   ├─ externer Sensor-Log-Task (20s)                    │  Ereignis-
+   ├─ CM4-SensorHub-Task (10s)                          │  Ereignis-
    ├─ WLAN-Watchdog, Config-Autosave, Statusleiste, ... │  schleife
    └─ Auslastungs-Monitor, Lärmpegel-Task, ...          ┘
 ```
@@ -87,18 +154,36 @@ außerhalb des Touch-Ereignisses aus. Der automatische Wechsel setzt nur
 die Konfiguration aus `config.load_readonly()` (Cache, jede Speicherung
 leert ihn) statt sie bei jedem Wechsel neu vom Flash zu laden.
 
+### Quer- und Hochformat
+
+`layout_view.py` (reine Logik, auch im Web-UI und in den Tests genutzt)
+bestimmt aus `display.orientation`/`display.flip` den `setRotation()`-Wert,
+der in `main.py` vor `m5ui.init()` gesetzt wird. Danach liest `main.py` die
+LVGL-Auflösung und trägt sie in `widgets/screen.py` ein (`screen.W/H`), das
+`GridLayout`, Statusleiste und Burger-Menü statt fester 1280×720 nutzen.
+Die Ausrichtung gilt fürs ganze Gerät und wirkt nach einem Neustart.
+
+Hochkant hat jedes Profil ein eigenes Raster (2×4 oder 2×5,
+`portrait_rows`) und ein eigenes Layout im Widget-Unterfeld `portrait`
+(`position`, `col_span`, `row_span`, `enabled`). `effective_profile()` liefert
+die Sicht für die jeweilige Ausrichtung; fehlt `portrait_layout` im Profil,
+leitet `auto_portrait_layout()` sie aus dem Querformat ab. Der Editor
+(`/dashboard?layout=portrait`) speichert über `store_portrait_layout()`,
+das die Querformat-Werte unangetastet lässt.
+
 ### Die laufenden Tasks
 
 | Task | Takt | Zweck |
 |---|---|---|
-| `accel_task` | 20 Hz | Beschleunigungssensor, STA/LTA-Erschütterungserkennung, ggf. Alarmton |
-| `accel_display_task` | 1 s | Beschleunigungs-Kachel aktualisieren |
-| `pc_status_task` | 3 s | PC-Status (`aida_sse_server.py`-Endpunkt), entkoppelt vom Grundtakt |
-| `network_state_task` | 2 s | Home-Assistant-/Atom-Ergebnisse aus dem Hintergrund anwenden |
+| `accel_task` (hmi) | 20 Hz | Beschleunigungssensor, STA/LTA-Erschütterungserkennung, ggf. Alarmton |
+| `accel_display_task` (hmi) | 1 s | Beschleunigungs-Kachel aktualisieren |
+| `network_state_task` | 2 s | Atom-Ergebnisse aus dem Hintergrund anwenden |
 | `local_sensor_log_task` | 10 s | BME688 + Mikrofon lesen, in den RAM-Verlauf schreiben, Sensor-Kacheln **sofort** aktualisieren (`_push_sensor_display()`) |
-| `external_sensor_log_task` | 20 s | Extern 1/2 über `fetch_worker` abfragen; Ergebnisse werden **jede Sekunde** abgeholt, in die Historie geschrieben und sofort angezeigt |
+| `cm4_hub` (hmi) | 10 s (einstellbar) | CM4 SensorHub abfragen (nicht blockierend), Verläufe, Alarme, Hub-Kacheln neu zeichnen |
+| `pc_status_task` (online) | 3 s | PC-/Server-Status-Kacheln abfragen (Hintergrund-Pool) |
+| `external_sensor_log_task` (online) | 20 s | Extern 1/2 abfragen, Verläufe in `external_histories` |
 | `noise_level_task` | 1 s | Mikrofon für das Lärmpegel-Widget - nur solange es auf dem aktiven Dashboard ist (Aufnahme mit `await`, Bänder in Häppchen) |
-| `dashboard_refresh_task` | 20 s (4 s in den ersten 90 s) | `refresh()`-Zyklus des Dashboards: Online-Widgets, lokale Sensor-Kacheln, HA |
+| `dashboard_refresh_task` | 20 s (4 s in den ersten 90 s) | `refresh()`-Zyklus des Dashboards: Wetter/KI, lokale Sensor-Kacheln, Atom |
 | `load_monitor_task` | 200 ms | misst die Verspätung der Haupt-Schleife, Zusammenfassung alle 60 s (Log + `/api/load`) |
 | `config_save_debounce_task` | 1 s | verzögertes, gesammeltes Schreiben von `config.json` |
 | `reload_watcher_task` | 0,5 s | Live-Reload nach Layout-/Theme-/Sprach-Änderungen aus dem Web-UI |
@@ -147,7 +232,7 @@ Fast der gesamte Code läuft in **genau einem** Thread (kooperativ über
 Haupt-Thread (asyncio)                    Hintergrund (_thread, echte Threads)
 ─────────────────────                     ───────────────────────────────────
 LVGL rendern, Touch                       fetch_worker: 3 Worker - HTTP-Calls
-Web-Server                       submit() an Wetter/News/HA/externe Sensoren/
+Web-Server                       submit() an Wetter/KI-Server/Atom-Boards/
 refresh()-Zyklen           ──────────►    SD-Lesezugriffe (widget_sources.py, ...)
    liest Ergebnisse         ◄──────────   schreibt NUR ein Daten-Dict zurück,
    per collect_results(ids)               fasst NIEMALS LVGL-Objekte an
@@ -158,8 +243,8 @@ refresh()-Zyklen           ──────────►    SD-Lesezugriffe 
 Anzeigen passiert immer im Haupt-Thread.
 
 **`collect_results(widget_ids=...)`**: jeder Verbraucher holt nur die
-Ergebnisse ab, die er selbst angefordert hat. Früher hat das Dashboard auch die
-Ergebnisse von `external_sensor_log_task()` "verschluckt".
+Ergebnisse ab, die er selbst angefordert hat (z.B. PC-/Atom-Abrufe getrennt
+vom Dashboard-Zyklus).
 
 **Exponentielles Backoff pro `widget_id`** für nicht antwortende Quellen, mit
 einem kurzen, zentralen Backoff für alle Widget-Abrufe (damit ein Fehlschlag
@@ -178,14 +263,13 @@ Zwei Klassen:
 
 - **`WidgetCatalogScreen`** (`screens/widget_catalog.py`) - die Basis. Enthält
   das Karten-/Raster-System (`GridLayout`/`Card` aus `widgets/`) und die
-  "klassischen" Widget-Typen (Uhr, Kalender, News, Krypto, Wetter, Aktien,
-  Zitat, Server-Status, Warnungen, Luftqualität, Elbe-Pegel, EWS, DEFCON,
-  Komplimente, Notizen, Umweltstation, Logo, Diagramme, WLED, PC-Status,
-  externes Raumklima).
+  Online-Kacheln (Uhr, Wetter, KI-Widgets, Logo, Umweltstation); Diagramme,
+  Gauges und Differenzdruck kommen über `ChartWidgetsMixin`
+  (`screens/chart_widgets.py`).
 - **`DashboardScreen`** (`screens/dashboard.py`, erbt davon) - ergänzt die
-  lokalen Sensor- und Schalter-Typen: Klima, Luftqualität (lokal/Extern 1/2),
-  Akustik-Ampel, Equalizer, **Lärmpegel**, Beschleunigung, Home Assistant,
-  Atom-Relais-Paar.
+  lokalen Sensor- und Schalter-Typen: Klima, Luftqualität (Tab5/SensorHub),
+  Akustik-Ampel, Equalizer, **Lärmpegel**, Beschleunigung/Erdbeben,
+  SensorHub-Kacheln, Atom-Relais-Paar.
 
 ### Der Dispatch-Mechanismus
 
@@ -197,7 +281,9 @@ builder = getattr(self, "_build_" + widget_type, None)
 ```
 
 Für einen neuen Typ reicht eine Methode `_build_<typ>()` (Aufbau) und optional
-`_fetch_<typ>()` (Aktualisierung). Ein `try/except` um jeden Builder sorgt
+`_fetch_<typ>()` (Aktualisierung) - für eine Kachel nur einer Betriebsart
+im passenden Mixin (`screens/online_widgets.py` bzw. `chart_widgets.py`,
+`lgph_widget.py`, `hx_widget.py`) und der Typ in `edition.MODES[...]["widget_types"]`. Ein `try/except` um jeden Builder sorgt
 dafür, dass ein fehlerhafter Typ nur diese eine Kachel leer lässt. Für feste
 Katalog-Typen braucht es zusätzlich einen Eintrag in `config.py`
 (`_DEFAULT_DASHBOARD_WIDGETS`, damit er im Editor erscheint) und in
@@ -207,12 +293,12 @@ stehen doppelt in `SPAN_LIMITS`/`ROW_SPAN_LIMITS` (Gerät) und
 
 ### Aktualisierungswege
 
-1. **Online-Widgets** (Wetter, News, Warnungen, Krypto, ...): über
+1. **Online-Widgets** (Wetter, KI-Widgets): über
    `_BACKGROUND_FETCHERS`/`FETCH_INTERVAL_S` (meist 15 min) +
    `fetch_worker.submit()`. Pro Zyklus werden höchstens
    `MAX_FETCHES_PER_CYCLE` (3) neue Abrufe angestoßen, sortiert nach
    Dringlichkeit.
-2. **Sensor-Widgets mit eigenem Abruf** (`climate_ext`, `env_sensor_mirror`):
+2. **Sensor-Widgets mit eigenem Abruf** (`env_sensor_mirror`, KI-Widgets):
    ebenfalls über `FETCH_INTERVAL_S`, aber mit 20 s, **ohne** Anrechnung auf
    `MAX_FETCHES_PER_CYCLE` (`SENSOR_KINDS`), damit sie nicht von fälligen
    Online-Widgets verdrängt werden. Weil `time.time()` nur Sekunden-Auflösung
@@ -228,13 +314,14 @@ stehen doppelt in `SPAN_LIMITS`/`ROW_SPAN_LIMITS` (Gerät) und
 
 ### Diagramm-Widgets im Detail
 
-`bar_chart`/`line_chart` zeigen eine Messgröße einer Quelle (intern/Extern 1/
-Extern 2) über einen wählbaren Zeitraum. `pressure_diff` hat einen festen
-Aufbau (Luftdruck Extern 1 minus Extern 2). Die Rohwerte werden **Index-
+`bar_chart`/`line_chart` zeigen eine Messgröße einer Quelle (Tab5, SensorHub-
+Slot oder SensorHub-Anlagenwerte `hubplant`) über einen wählbaren Zeitraum.
+`pressure_diff` hat einen festen Aufbau (Differenzdruck des SensorHubs,
+`cm4_hub.diff_history`). Die Rohwerte werden **Index-
 basiert** in gleich große Buckets aufgeteilt und gemittelt (10/20 Punkte bei
 Linie, 6/12 bei Balken, je nach Kachelbreite).
 
-Jede Quelle (intern, Extern 1/2) liefert über `TieredHistory._buf` fein
+Jede Quelle (Tab5, SensorHub-Slot) liefert über `TieredHistory._buf` fein
 (letzte Stunde) und grob (3-Minuten-Mittel bis 6 h) als eine Liste - siehe
 Abschnitt 5.
 
@@ -244,21 +331,6 @@ deshalb nur beim Aufbau gesetzt, nie bei jedem Repaint. Große Charts sind
 generell teuer (Software-Rendering) - Diagramme bleiben deshalb bewusst
 kachelgroß.
 
-### Warnungen-Widget (NINA)
-
-`_build_warnings()` legt einen Rahmen-Container (Höhe = Inhalt) mit einem
-Label fester Breite an. Bei aktiver Warnung bekommt der Rahmen die Farbe des
-Ereignisses (amber = mittel, rot = schwer/extrem) und einen leicht eingefärbten
-Hintergrund. `_fit_warning_text()` misst die Meldung und wählt:
-1. die erste Layout-Stufe aus `WARN_LAYOUTS` (Rahmen/Abstand, Schriftgröße),
-   bei der der Text in 2 Zeilen passt,
-2. sonst die größte Schrift, mit der der **ganze** Text in die Kachel passt
-   (der Rahmen wächst auf 3, 4, ... Zeilen),
-3. sonst die kleinste Stufe, abgeschnitten an der Kachelunterkante.
-
-Die Textausrichtung folgt der Spalte (`card.align`: links/Mitte/rechts,
-Fallback zentriert).
-
 ### Lärmpegel-Widget
 
 `_build_noise_level()` zeigt den geschätzten dB-Wert (grün < 55, amber < 70,
@@ -267,6 +339,63 @@ rot ab 70 - dieselben Grenzen wie die Akustik-Ampel in
 Frequenzband einen Balken. Die Balkenhöhe ist die Bandverteilung (relativ zum
 lautesten Band) mal dem Gesamtpegel, damit ein leiser Raum keine vollen Balken
 zeigt. Aktualisiert bei jeder Mikrofonmessung und über `noise_level_task`.
+
+### log-p-h-Diagramm der Kälteanlage (`lgph.py`, `screens/lgph_widget.py`)
+
+`lgph.py` ist reine Rechnung (CPython-testbar): lädt die Tabelle des
+Kältemittels (`static/kmt_<NAME>.json`, nur eine im RAM), interpoliert
+Sättigung (Siede-/Taudruck, h' und h'' je Temperatur) und Heißgas (h und s
+über einem Gitter aus log-p × Überhitzung) und bildet aus `cm4_hub.section
+("cooling")` die Punkte 1-4: 1 aus Niederdruck + Sauggastemperatur, 2 über
+die Isentrope (s1 bei Hochdruck) und den isentropen Wirkungsgrad, 3 aus
+Hochdruck + Flüssigkeitstemperatur, 4 isenthalp. Dazu q0, w, qc, COP,
+Carnot, Gütegrad, Druckverhältnis, x4, t2 und mit dem Energiezähler den EER
+(`electric_power()` summiert die gewählten Zähler): mit Wasser-Volumenstrom
+gemessen (Q0 aus dem Kaltwasser), sonst geschätzt über den Massenstrom
+m = P_el x Motorwirkungsgrad / w (dann EER = Motorwirkungsgrad x COP).
+`pressure_offset()` erkennt Über- oder Absolutdruck am Vergleich mit T0/Tc
+des Hubs. `diagram()` rechnet alles in Pixel um (log-Achse für p).
+
+`LgphMixin` (von `DashboardScreen` geerbt) zeichnet mit einfachen
+LVGL-Objekten: `lv.line` für Glocke und Kreisprozess (die Punktlisten
+bleiben referenziert, LVGL hält nur Zeiger), kleine Kreise für 1-4, Labels
+für Achsen und Werte. Zwei Kacheln, je 1x1 bis 2x2: `hub_lgph` (Diagramm,
+darunter eine Zeile COP/EER - `build_diagram_area()`) und
+`hub_lgph_values` (Leistungsdaten - `build_values_panel()`: Hauptwert groß,
+Kennzahlen in 1 oder 2 Spalten, Schrift nach Spaltenbreite aus
+`ROW_FONTS`). Beide Helfer nutzt auch `hx_widget.py`. Jede Kachel rechnet
+mit ihren eigenen Einstellungen; der Editor (`copyLgphSettings()` in
+`dashboard.js`) übernimmt sie beim Hinzufügen von einer vorhandenen
+log-p-h-Kachel. Neu gezeichnet nach jeder Hub-Runde über
+`refresh_hub_widgets()`; Achsen nur, wenn sich der Ausschnitt ändert. `/api/lgph` liefert dieselbe Rechnung plus Glocke
+und Isothermen für die Web-Seite `/kaelte` (`static/kaelte.js`, SVG).
+
+Der Kreisprozess wird in vier `lv.line`-Abschnitten gezeichnet
+(`segments()`), Farben wie im dc-monitor (`SEGMENT_COLORS`,
+`hx_chart.LINE_COLORS`, dunkle/helle Variante nach Hintergrund).
+
+### h,x-Diagramm des Luftkühlers (`hx_chart.py`, `screens/hx_widget.py`)
+
+Gerechnet wird im CM4 SensorHub (`hx.py` dort): `/api/data` hat den Block
+`hx` mit Werten, Punkten 1/2/K als `[x g/kg, t °C]`, Achsenbereich und der
+Bewertung als `code` + `args`. `cm4_hub._parse_hx()` übernimmt ihn in
+`STATE["hx"]`, `section("hx")` liefert ihn an die Kachel. `hx_chart.py`
+(CPython-testbar) rechnet nur Pixel (y = 1,006 t + 0,00186 t x wie im
+dc-monitor; Sättigungs- und phi-Linien nach Magnus) und deutsche Texte aus
+den Codes. `HxMixin` zeichnet das Gitter nur bei neuem Ausschnitt/Luftdruck
+neu, den Prozess nur bei geänderten Werten. Wie bei log p-h zwei Kacheln:
+`hub_hx` (Diagramm, darunter Q und K) und `hub_hx_values` (Kennzahlen und
+ab 2 Kacheln Höhe der wichtigste Hinweis).
+
+Frühere Versionen hatten dafür feste Seiten ("Kaelteanlage" = Dashboard 4,
+"Kuehler h,x" = Dashboard 5). `config._migrate_plant_pages()` macht daraus
+beim Laden wieder 4 normale Dashboards: unveränderte Seiten werden zu
+Dashboard 4 mit beiden Diagrammen (2x2) und ihren Leistungsdaten (2x1),
+die log-p-h-Einstellungen wandern mit.
+
+Die Tabellen erzeugt `tools/gen_refrigerants.py` am PC aus CoolProp
+(Bezug IIR: h = 200 kJ/kg, s = 1 kJ/kgK bei 0 °C siedend); Gemische wie
+R454B/R448A über HEOS-Mischungen mit Massenanteilen.
 
 ### Atom-Relais
 
@@ -289,7 +418,7 @@ nur, was die Diagramm-Widgets (10 min bis 6 h, höchstens 20 Punkte) und
 |---|---|---|
 | Inhalt | jeder Messwert der letzten ~65 min | 3-Minuten-Mittelwert bis 6 h zurück |
 | Einträge (10-s-Takt) | ca. 390 | max. 120 |
-| Messgrößen | lokal: `temp_c`, `humidity`, `pressure_hpa`, `iaq_score`, `sound_db`; Extern 1/2: die ersten vier | |
+| Messgrößen | lokal: `temp_c`, `humidity`, `pressure_hpa`, `iaq_score`, `sound_db`; SensorHub-Slots: siehe `cm4_hub.py` | |
 
 `_buf` liefert beide Teile als eine chronologische Liste (zwischengespeichert bis
 zum nächsten `add()`), daher funktionieren alle Leser wie bisher. Nach einem
@@ -322,26 +451,26 @@ automatisch die Betriebsart. Der Gesamtpegel ist ein Schätzwert
 `dBFS + CAL_OFFSET_DB` (100), die Frequenzbänder kommen per Goertzel-Algorithmus
 (0-100-Skala).
 
-### Externe Quellen
+### Zusammengefasste Sensor-Kacheln
+
+`climate` und `air_quality` gibt es nur einmal als Typ; die Quelle steht im
+Feld `sensor`: `internal` (Tab5) oder `hub1`..`hub9` (CM4 SensorHub,
+`edition.TILE_SOURCES`).
+`DashboardScreen._build_climate()/_build_air_quality()` verzweigen danach.
+Die früheren Einzeltypen (`hub_climate`, `hub_air_quality`) stellt `config._migrate_sensor_tiles()` beim Laden um;
+unbenutzte, ausgeschaltete Platzhalter fallen dabei weg.
+
+### Externe Quellen (online)
 
 `external_sensor_log_task()` stößt alle 20 s pro Quelle einen Abruf an
 (`widget_sources.fetch_climate_ext`) und holt die Ergebnisse jede Sekunde ab.
 Werte landen in `external_histories`; Klima-/Luftqualitäts-Kacheln mit Quelle
-"Extern n", die Diagramme und `/api/external-sensors-status` lesen von dort.
-Eine Klima-Kachel mit Quelle "Anderes Gerät" (`sensor: "url"`, intern Kind
-`climate_ext`) fragt ihr Gerät dagegen selbst ab.
+"Extern 1/2" und `/api/external-sensors-status` lesen von dort
+(`edition.MAX_EXTERNAL` = 2, in hmi 0). Eine Klima-Kachel mit Quelle
+"Anderes Gerät" (`sensor: "url"`, intern Kind `climate_ext`) fragt ihr Gerät
+selbst ab.
 
-### Zusammengefasste Sensor-Kacheln
-
-`climate` und `air_quality` gibt es nur einmal als Typ; die Quelle steht im
-Feld `sensor` - dieselben Werte wie bei den Diagrammen: `internal` (Tab5),
-`ext1`..`ext5`, `hub1`..`hub9` (CM4 SensorHub), bei Klima zusätzlich `url`.
-`DashboardScreen._build_climate()/_build_air_quality()` verzweigen danach.
-Die früheren Einzeltypen (`climate_ext`, `air_quality_ext1-5`, `hub_climate`,
-`hub_air_quality`) stellt `config._migrate_sensor_tiles()` beim Laden um;
-unbenutzte, ausgeschaltete Platzhalter fallen dabei weg.
-
-### CM4 SensorHub (`cm4_hub.py`)
+### CM4 SensorHub (`cm4_hub.py`, hmi)
 
 Eigener asyncio-Task, fragt `<adresse>/api/data` (Schema
 `core2-sensorhub.data/1`) über `sensor_hub.http_get` ab. Je benutztem Slot ein
@@ -409,13 +538,40 @@ Dashboard. Seiten:
 | Route | Zweck |
 |---|---|
 | `/` | Live-Spiegel des aktiven Dashboards |
-| `/sensors` | Live-Werte (lokal + Extern 1/2), IAQ-Kalibrierung, Offsets, externe Sensoren, Differenzdruck, Mikrofon |
+| `/sensors` | Live-Werte (lokal + CM4 SensorHub), SensorHub-Adresse und -Alarme, IAQ-Kalibrierung, Offsets, Mikrofon |
 | `/dashboard` | Layout-Editor, ein Reiter pro Profil (`?profile=<id>`) |
-| `/notes` | Notizen |
 | `/switches` | Atom-Relais schalten, Boards konfigurieren/umbenennen (`/atom/save`, `/atom/rename`) |
-| `/system` | WLAN, AP, Passwort, Theme/Sprache, WLED, Speicher, Akku, Auslastung, Neustart, UIFlow2-Menü |
+| `/system` | WLAN, AP, Passwort, Theme/Sprache, Speicher, Akku, Auslastung, Neustart |
 
-Seitenbreite max. 1100 px (`static/style.css`). Statische Dateien werden mit
+**Layout** nach der oxinon-Designvorlage (wie dc-monitor und die SensorHubs): Kopfzeile mit Logo und
+Burger-Menü, darunter eine Hauptcard mit Seitenkopf (`.page-head`: Titel, Betriebsart, WLAN- und
+Auslastungs-Pille); die Karten der Seiten sind Panels darin (Inhalt max. 1248 px). Grundgerüst in
+`web_pages.PAGE_SHELL`, die Seitenliste des Menüs (mit Linien-Icons und Unterzeile) aus `_NAV_PAGES`
+(Notizen nur online, Kälte nur hmi); Seiten-Reiter gibt es nicht mehr.
+
+Das Burger-Menü hat drei Abschnitte:
+- **Einstellungen**: Sprache der Web-UI (Deutsch/English, pro Browser, `localStorage` `oxinonLang`),
+  Farbschema Blau/Rot (gilt für alle Geräte: `web_ui.color_variant`, gespeichert über
+  `POST /system/web-variant`) und Dunkelmodus (pro Browser, `oxinonTheme`, Standard dunkel).
+- **Seiten**: Start, Sensoren, Dashboard, Schalter, Notizen bzw. Kälte, System.
+- **Info**: Alle Daten (`/api/all`), oxinon.com.
+
+Reihenfolge im `<head>`: `/ui.js` (setzt Hell/Dunkel und `data-accent` vor dem ersten Zeichnen) →
+`i18n.js` → `layout.css` + `components.css` (Vorlage) → `style.css` (Tab5-Elemente, bildet die alten
+Variablen auf die Tokens der Vorlage ab) → `icons.js`; am Ende `shell.js` (Menü, Hell/Dunkel,
+Farbschema, Sprache). `static/` bleibt flach (der Server liefert keine Unterordner aus), die
+Schriften der Vorlage liegen deshalb direkt in `static/`; die Lizenzen in `tools/fonts-licenses/`.
+
+**Sprache der Web-UI**: Ausgangssprache ist Deutsch (Text im HTML/JS). Für Englisch lädt `i18n.js`
+`static/en.js`: `T` (Schlüssel = deutscher Text) für Textknoten und Attribute, `H` für Absätze mit
+Auszeichnung, `S` für Texte in den JSON-Antworten. Ein MutationObserver übersetzt auch nachgeladene
+Inhalte; Texte mit eingesetzten Werten laufen über `t('… {n} …', {n})`. Die JSON-Antworten des Tab5
+übersetzt der Browser beim Lesen (`Response.json` wird in `i18n.js` erweitert) – auf dem Gerät läuft
+dafür nichts. Nutzerinhalte (News, Notizen, Home Assistant, Orte, `/api/all`, `/api/data`) bleiben
+unverändert. Die Sprache des Tab5-Bildschirms (`/system` → Darstellung) ist davon unabhängig.
+Neue Texte: in `en.js` ergänzen; fehlende zeigt `window.I18N_MISSING` in der Browser-Konsole.
+
+Statische Dateien werden mit
 Versions-Parameter (`?v=N`) eingebunden - nach Änderungen an `static/*` die
 Nummer in `web_server.py` erhöhen, damit Browser nicht aus dem Cache laden.
 
@@ -442,7 +598,7 @@ markiert Überlappungen), darunter alle eingeschalteten Kacheln nach Position
 sortiert, ganz unten die zugeklappte Bibliothek der ausgeschalteten Kacheln
 nach Kategorie (`DASHBOARD_CATEGORIES`). An/Aus verschiebt eine Zeile live
 zwischen beiden Bereichen. Beliebig oft instanziierbare Typen
-(`MULTI_WIDGET_TYPES`: Klima/Luftqualität, Diagramme, SensorHub-Kacheln, HA)
+(`MULTI_WIDGET_TYPES`: Klima/Luftqualität, Diagramme, SensorHub-Kacheln)
 kommen über das eine Menü "+ Kachel hinzufügen": `_add_menu_html()` rendert
 für jeden Typ eine `<template>`-Vorlage mit derselben Funktion
 (`_widget_block_html()`) wie die gespeicherten Zeilen; `addTile()` klont sie
@@ -474,16 +630,22 @@ nur noch und vergibt eine neue id.
   in-place verändert. Nur ASCII-Text, weil die LVGL-Fonts dieser Firmware
   keine Umlaute können (Web-UI nicht betroffen).
 - **`theme.py`**: ein `COLORS`-Dict mit semantischen Namen
-  (`COLORS["accent"]`, `COLORS["up"]`, ...).
-- **`widgets/status_bar.py`**: Burger-Button, WLAN- und Akku-Symbol (immer
+  (`COLORS["accent"]`, `COLORS["up"]`, ...). Farbschemata `theme_mode`:
+  dark, light, night, terminal, contrast oder custom mit eigenen Farben aus
+  `theme_colors` (bg, fg, fg_dim, fg_faint, accent, up, amber, red; gedimmte
+  Texte leer = aus Hintergrund und Text gemischt). Einstellbar unter
+  `/system` → Darstellung, wirkt per Live-Reload (Dashboard wird neu gebaut,
+  der Page-Hintergrund nachgezogen).
+- **`widgets/screen.py`**: tatsächliche Bildschirmgröße (quer 1280×720,
+  hochkant 720×1280), von `main.py` nach `m5ui.init()` gesetzt.
+- **`widgets/status_bar.py`**: Burger-Button, Dashboard-Tabs (werden
+  hochkant schmaler, "Dash N"), WLAN- und Akku-Symbol (immer
   hell, ohne Prozent/Spannung - die stehen auf `/system`).
 - **`ntp_clock.py`**: NTP-Zeitsync + lokale Zeitzonen-Umrechnung.
 - **`fetch_worker.py`**: siehe Abschnitt 3.
-- **`widget_sources.py`**: Daten-Abrufe gegen öffentliche, key-lose APIs
-  (Open-Meteo, RSS, CoinGecko, Yahoo Finance, ZenQuotes, warnung.bund.de,
-  PEGELONLINE, iCal) sowie externe Sensoren, WLED, PC-/Server-Status.
-- **`ha_client.py` / `atom_client.py` / `api_client.py`**: HTTP-Clients für
-  Home Assistant, Atom-Relais-Boards bzw. generische APIs.
+- **`widget_sources.py`**: Wetter (Open-Meteo, key-los), Ortssuche und die
+  KI-Widgets (dc-monitor/room-monitor).
+- **`atom_client.py`**: HTTP-Client für die Atom-Relais-Boards.
 
 ---
 

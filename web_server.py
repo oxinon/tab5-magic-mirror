@@ -8,6 +8,8 @@ screens/dashboard.py):
   2. Dashboard         - Kachel-Layout-Editor für ALLE Widgets des EINEN
      ("/dashboard")     Tab5-Dashboards (Position/Breite/Ein-Aus, plus
                         Titel/Entity bei Home-Assistant-Kacheln) - ersetzt
+     ("/dashboard")     Tab5-Dashboards (Position/Breite/Ein-Aus, Quelle,
+                        Diagramm-/Gauge-Einstellungen) - ersetzt
                         die früheren getrennten Seiten /environment,
                         /room_dashboard und /magic_mirror.
   3. System            - WLAN (Status/Verbinden/Access Point), Theme,
@@ -43,16 +45,20 @@ Bereitgestellte Routen:
   GET  /api/wifi-status          -> aktueller WLAN-Status als JSON (Polling)
   GET  /api/network-status       -> IP-Konfiguration + Zustand WLAN/LAN (net_config.py)
   GET  /api/data                 -> alle Messwerte im Core2-SensorHub-Format (api_data.py):
-                                    Extern 1/2, Differenzdruck, Mikrofon, Beschleunigung;
+                                    Extern 1/2, Differenzdruck, Mikrofon;
+                                    Mikrofon, Beschleunigung;
                                     Long-Poll ?since=<seq>&wait=<s>
   GET  /api/sensor-extras        -> Differenzdruck + Mikrofon (Stand und Einstellungen)
   POST /sensor-extras/save       -> Differenzdruck-Umkehrung/-Nullpunkt, Mikrofon-Offset (JSON)
-  POST /api/diff-zero            -> {"action": "zero"|"reset"} Differenzdruck-Nullabgleich
-  POST /api/upload-logo-bin?name= -> fertig umgewandeltes Logo (im Browser erzeugt), gestreamt
+  POST /api/upload-logo-bin?name=&profile=&widget= -> fertig umgewandeltes Logo (im Browser
+                                     erzeugt), gestreamt; mit profile/widget sofort in der Kachel
   POST /api/noise-calibrate      -> {"reference_db": ..} Mikrofon-Offset aus Referenzpegel
   POST /api/noise-reset          -> Spitzenwert des Pegels zurücksetzen
   POST /network/save             -> DHCP/statisch für WLAN und LAN-Modul speichern
   POST /system/save              -> Theme/Sprache speichern (löst Live-Reload aus, siehe main.py)
+  POST /system/web-variant       -> Farbschema der Web-UI (color_variant=blue|red) aus dem Burger-Menü, gilt für alle Geräte
+  GET  /ui.js                     -> setzt vor dem ersten Zeichnen Hell/Dunkel (Browser) und das Farbschema (web_ui.color_variant)
+  POST /system/mode               -> Betriebsart wechseln (online/hmi), speichert und startet neu
   POST /system/reboot             -> Tab5 neu starten (z.B. nach Layout-/Widget-Änderungen,
                                       damit nicht jedes Mal das USB-Kabel gezogen werden muss)
   POST /save                     -> Sensor-Modus/Grafik-Zeitraum/IAQ-Modus
@@ -61,6 +67,7 @@ Bereitgestellte Routen:
   POST /external-sources/save    -> bis zu 2 externe BME688-Quellen fürs Sensor-Dashboard
                                      speichern (wirkt erst nach Neustart, siehe dort)
   GET  /api/list-logos             -> bereits hochgeladene Logo-.bin-Dateien auflisten
+  POST /api/use-logo               -> filename, profile, widget: vorhandenes Logo sofort in der Kachel
                                      (Name + Größe), Ergänzung zu Punkt 7
   POST /api/delete-logo            -> eine hochgeladene Logo-.bin-Datei löschen
   POST /api/upload-logo           -> PNG-Datei hochladen, wird serverseitig ins
@@ -71,20 +78,21 @@ Bereitgestellte Routen:
   POST /dashboard/set-active     -> welches Profil am Gerät angezeigt wird umschalten
                                      (zusätzlich zum Burger-Menü-Button am Tab5 selbst)
   GET  /api/all                   -> ALLE gesammelten Informationen in einem Aufruf (Sensoren,
-                                     Extern 1/2, Verlaufs-Zusammenfassung, Widgets, Relais,
+                                     Extern 1/2, Verlaufs-Zusammenfassung, Widgets,
+                                     SensorHub, Verlaufs-Zusammenfassung, Widgets, Relais,
                                      System) inkl. Erklärung der Werte - z.B. für eine KI
   GET  /api/status                -> aktuelle Messwerte aller Sensoren als JSON
   GET  /api/ha-states              -> aktuelle Home-Assistant-Zustände der im
                                       Dashboard konfigurierten ha_entity/ha_switch-Kacheln
   GET  /api/geocode?q=...          -> Standortsuche für Wetter/Luftqualität (Open-Meteo)
   GET  /api/ags-search?q=...       -> Regionalschlüssel-Suche für Warnungen (openplzapi.org)
-  GET  /api/sync?relay=N&state=0|1 -> Push-Update vom gepairten Atom-Relais-Board (siehe atom_client.py)
-  GET  /api/atom-status            -> aktueller Zustand beider Atom-Relais (für /switches)
   GET  /api/climate-ext-status     -> aktueller Zustand des externen Raumklima-Geräts (für die Start-Seite)
   GET  /api/external-sensors-status -> aktuelle Werte ALLER konfigurierten externen
                                        Sensor-Quellen (Phase A, config.py room_sensor.
                                        external_sources) für die /sensors-Seite -
                                        liest aus dem Hintergrund-Ringpuffer, kein Live-Abruf
+  GET  /api/sync?relay=N&state=0|1 -> Push-Update vom gepairten Atom-Relais-Board (siehe atom_client.py)
+  GET  /api/atom-status            -> aktueller Zustand beider Atom-Relais (für /switches)
   GET  /static/<datei>              -> statische Dateien (Chart.js, gemeinsames Stylesheet,
                                        pro Seite ausgelagerte .js-Dateien - Optimierungs-
                                        Backlog Punkte 1 und 5/7), liegen auf dem Flash unter
@@ -96,6 +104,12 @@ Bereitgestellte Routen:
   POST /atom/save                  -> Atom-Board-Verbindung speichern (enabled/base_url)
   POST /atom/rename                -> Atom-Board umbenennen (name, board_index)
   POST /server/save                -> Magic-Mirror-Server-Verbindung speichern (enabled/base_url, für Server-Status-Kachel)
+  GET  /switches                   -> Atom-Schalter: Relais schalten, Boards benennen/verbinden
+  GET  /api/atom-status/<board>    -> Zustand beider Relais eines Atom-Boards
+  POST /api/atom-toggle/<board>/<1|2> -> ein Atom-Relais umschalten
+  POST /atom/save                  -> Atom-Board-Verbindung speichern (board_index, enabled, base_url)
+  POST /atom/rename                -> Atom-Board umbenennen (board_index, name)
+  GET  /api/sync?relay=N&state=0|1 -> Push vom Atom-Board (Taster), aktualisiert nur die Anzeige
   GET  /notes                      -> Notizen-Seite (Einträge abhaken/bearbeiten/hinzufügen/löschen)
   POST /notes/save                 -> Notizen-Liste komplett speichern (wirkt sofort)
 
@@ -127,12 +141,13 @@ import ujson as json
 import widget_sources
 import png_convert
 import fetch_worker
+import layout_view
 # Seiten, Editor und Beschriftungen liegen in web_pages.py (Aufräumen)
 from web_pages import (
-    _dashboard_page_html, _sensors_page_html, _start_page_html, _system_page_html,
-    _switches_page_html, _notes_page_html, _get_active_dashboard_widgets,
-    CM4_ALARM_DEFAULTS, IAQ_MODE_LABELS, THEME_LABELS, LANGUAGE_LABELS,
-    MAX_EXTERNAL, ATOM_NAME_MAX_LEN,
+    _dashboard_page_html, _sensors_page_html, _start_page_html, _system_page_html, _kaelte_page_html,
+    _notes_page_html, _get_active_dashboard_widgets, _switches_page_html, ATOM_NAME_MAX_LEN,
+    CM4_ALARM_DEFAULTS, IAQ_MODE_LABELS, THEME_LABELS, THEME_ROLE_LABELS, LANGUAGE_LABELS,
+    MAX_EXTERNAL,
 )
 
 # Optimierungs-Backlog Punkt 7 (siehe "/api/upload-logo"-Route
@@ -291,10 +306,19 @@ CSRF_TOKEN = _generate_csrf_token()
 # (Chart.js, gemeinsames Stylesheet, pro Seite ausgelagerte .js-Dateien)
 # liegen unter diesem einen Verzeichnis auf dem Flash.
 STATIC_DIR = "/flash/static"
+COLOR_VARIANTS = ("blue", "red")     # Farbvariante der Web-Oberfläche (web_ui.color_variant)
+
+
+def _color_variant(cfg):
+    v = ((cfg or {}).get("web_ui") or {}).get("color_variant")
+    return v if v in COLOR_VARIANTS else COLOR_VARIANTS[0]
+
+
 STATIC_CONTENT_TYPES = {
     ".js": "application/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".png": "image/png",
+    ".woff2": "font/woff2",     # Schriften der Layout-Vorlage (layout.css)
 }
 
 get_state = None
@@ -320,6 +344,13 @@ get_external_sensors_state = None
 # Live-Spiegel auf "/" (Phase B) - liest nur, was ohnehin schon für das
 # Tab5-Display abgerufen wurde, kein zusätzlicher Netzwerk-Traffic.
 get_widget_snapshot = None
+# Atom-Relais-Boards (main.py verdrahtet): Push vom Atom -> Anzeige,
+# Funktion(board_index, relay_id, is_on); Status/Umschalten je Board;
+# aktuelle "atom_boards"-Liste fuer _match_atom_board_by_peer().
+relay_set_from_partner = None
+atom_get_status = None
+atom_toggle = None
+get_atom_boards_cfg = None
 iaq_reset = None
 set_sensor_offsets = None
 wifi_mgr = None
@@ -343,7 +374,7 @@ sensor_hub = None        # sensor_hub.py
 cm4_hub = None           # cm4_hub.py (CM4Stack SensorHub als Datenquelle)
 reset_noise_peak = None  # Spitzenwert des Lärmpegels zurücksetzen
 get_noise = None         # -> dict mit aktuellem Pegel (main.py::_noise_api)
-get_pressure_diff = None # -> dict Differenzdruck (main.py::_pressure_diff_info)
+get_pressure_diff = None # -> dict Differenzdruck (nur HMI-Projekt; hier None)
 get_mic_source = None    # -> sensors.microphone.LocalMicSource (Kalibrier-Offset live setzen)
 # Funktion() -> Dict mit ALLEN gesammelten Informationen (main.py::_get_api_all).
 get_api_all = None
@@ -377,6 +408,7 @@ get_atom_boards_cfg = None
 # Umbau darf nur im selben Tick wie main.py's übrige LVGL-Arbeit passieren,
 # nicht mitten aus einem HTTP-Request-Handler heraus.
 request_reload = None
+get_orientation = None   # -> "landscape"/"portrait", Ausrichtung seit dem letzten Start (main.py)
 
 
 
@@ -471,14 +503,47 @@ async def _receive_logo_bin(reader, writer, headers, query_fields):
             pass
         _os.rename(tmp_path, save_path)
         print("Web-UI: Logo gespeichert:", save_path, "%dx%d" % (w, h))
+        # Wie beim Core2: hochgeladen = sofort in Gebrauch. Die Logo-Kachel des
+        # Dashboards (profile/widget aus dem Editor) bekommt die Datei direkt
+        # in die Config, das Dashboard baut sich neu auf - kein zweiter Schritt
+        # ("Alles speichern") mehr noetig, damit das Logo erscheint.
+        used = _use_logo_file(query_fields.get("profile"), query_fields.get("widget"), save_path)
         await _send(writer, "200 OK", "application/json",
-                     json.dumps({"ok": True, "path": save_path, "w": w, "h": h}))
+                     json.dumps({"ok": True, "path": save_path, "w": w, "h": h,
+                                 "applied": used is not None, "enabled": bool(used and used.get("enabled"))}))
     except Exception as e:
         try:
             _os.remove(tmp_path)
         except Exception:
             pass
         await _fail("400 Bad Request", "Upload fehlgeschlagen: %s" % e)
+
+
+def _use_logo_file(profile_id, widget_id, path):
+    """Logo-Kachel widget_id im Dashboard profile_id auf die Datei path setzen
+    und speichern (gilt quer und hochkant). -> Widget-Dict oder None."""
+    if not profile_id or not widget_id or cfg_load is None or cfg_save is None:
+        return None
+    try:
+        cfg = cfg_load()
+        profiles = cfg.get("screens", {}).get("dashboards", [])
+        profile = next((p for p in profiles if p.get("id") == profile_id), None)
+        if profile is None:
+            return None
+        hit = None
+        for w in profile.get("widgets") or []:      # Hochkant-Werte stehen im selben Widget ("portrait")
+            if isinstance(w, dict) and w.get("id") == widget_id and w.get("type") == "logo":
+                w["file"] = path
+                hit = w
+        if hit is None:
+            return None
+        cfg_save(cfg)
+        if request_reload and profile_id == cfg.get("screens", {}).get("active_dashboard_id"):
+            request_reload()
+        return hit
+    except Exception as e:
+        print("Web-UI: Logo konnte nicht in die Kachel uebernommen werden:", e)
+        return None
 
 
 def _safe_logo_basename(name):
@@ -555,7 +620,7 @@ _SECURITY_HEADERS = ("X-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r
 # an fremde Server schicken oder fremden Code nachladen. ('unsafe-inline' ist
 # noetig, weil die Seiten kleine Inline-Skripte/onclick-Handler nutzen.)
 _CSP_HEADER = ("Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; "
-               "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "
+               "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; "
                "frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n")
 
 
@@ -722,7 +787,7 @@ _bg_token = 0
 async def _bg_call(key, fn, timeout_s=20):
     """Fuehrt fn() in einem HINTERGRUND-Thread aus und wartet (async, ohne die
     Event-Loop zu blockieren) auf das Ergebnis. Frueher liefen z.B. Geocode-
-    Suche (bis 12s), Home-Assistant-, Atom- und Historien-Abfragen direkt im
+    Suche (bis 12s), Home-Assistant- und Historien-Abfragen direkt im
     Web-Handler und froren waehrenddessen das ganze Geraet (Display, Touch,
     Uhr) ein. Rueckgabe: (True, wert) oder (False, fehlertext)."""
     global _bg_token
@@ -839,6 +904,43 @@ def _save_sensor_extras(data):
     cfg_save(cfg)
     _apply_mic_offset(nc.get("calibration_offset_db", 100.0))
     return True, "Gespeichert - wirkt sofort."
+
+
+def _lgph_settings(widget_id=None):
+    """Einstellungen der log-p-h-Kachel: die Kachel mit dieser id, sonst die
+    erste log-p-h-Kachel (Diagramm oder Leistungsdaten, aktives Profil
+    zuerst), sonst Standardwerte."""
+    cfg = _cfg_ro()
+    sc = cfg.get("screens", {}) or {}
+    profiles = sc.get("dashboards", []) or []
+    active = sc.get("active_dashboard_id")
+    profiles = sorted(profiles, key=lambda p: 0 if p.get("id") == active else 1)
+    found = None
+    for p in profiles:
+        for w in p.get("widgets", []) or []:
+            if w.get("type") not in ("hub_lgph", "hub_lgph_values"):
+                continue
+            if widget_id and w.get("id") == widget_id:
+                return w
+            if found is None:
+                found = w
+    return found or {}
+
+
+def _lgph_payload(widget_id=None):
+    import lgph
+    settings = _lgph_settings(widget_id)
+    if cm4_hub is None:
+        cooling, energy = {"_offline": True, "msg": "SensorHub nicht geladen"}, None
+    else:
+        cooling, energy = cm4_hub.section("cooling"), cm4_hub.section("energy")
+    if cooling.get("_offline"):
+        data = lgph.api_payload({"refrigerant": settings.get("refrigerant") or ""}, settings)
+        data.update({"ok": False, "msg": cooling.get("msg") or "SensorHub offline", "points": [], "values": {},
+                     "lines": [("Status", cooling.get("msg") or "SensorHub offline")]})
+        data.pop("isentrope", None)
+        return data
+    return lgph.api_payload(cooling, settings, None if (energy or {}).get("_offline") else energy)
 
 
 def _apply_mic_offset(offset):
@@ -1124,7 +1226,11 @@ async def _handle_request(reader, writer, request_line):
         elif path == "/dashboard" and method == "GET":
             cfg = cfg_load()
             await _send(writer, "200 OK", "text/html; charset=utf-8",
-                         _dashboard_page_html(cfg, query_fields.get("profile")))
+                         _dashboard_page_html(cfg, query_fields.get("profile"), query_fields.get("layout")))
+
+        elif path == "/switches" and method == "GET":
+            cfg = cfg_load()
+            await _send(writer, "200 OK", "text/html; charset=utf-8", _switches_page_html(cfg))
 
         elif path == "/notes" and method == "GET":
             cfg = cfg_load()
@@ -1164,13 +1270,12 @@ async def _handle_request(reader, writer, request_line):
                 request_reload()
             await _send(writer, "200 OK", "application/json", json.dumps({"ok": True}))
 
-        elif path == "/switches" and method == "GET":
-            cfg = cfg_load()
-            await _send(writer, "200 OK", "text/html; charset=utf-8", _switches_page_html(cfg))
-
         elif path == "/system" and method == "GET":
             cfg = cfg_load()
             await _send(writer, "200 OK", "text/html; charset=utf-8", _system_page_html(cfg))
+
+        elif path == "/kaelte" and method == "GET":
+            await _send(writer, "200 OK", "text/html; charset=utf-8", _kaelte_page_html(_cfg_ro()))
 
         elif path == "/wifi/connect" and method == "POST":
             fields = _parse_qs(body.decode())
@@ -1247,26 +1352,6 @@ async def _handle_request(reader, writer, request_line):
             ok, msg = _save_sensor_extras(_json_body(body))
             await _send(writer, "200 OK" if ok else "400 Bad Request", "application/json",
                          json.dumps({"ok": ok, "msg": msg}))
-
-        elif path == "/api/diff-zero" and method == "POST":
-            data = _json_body(body) or {}
-            cfg = cfg_load()
-            dc = cfg.setdefault("sensor_hub", {}).setdefault("diff", {})
-            if data.get("action") == "reset":
-                dc["zero_offset_pa"] = 0.0
-                ok, msg = True, "Nullabgleich zurückgesetzt."
-            else:
-                dp = get_pressure_diff() if get_pressure_diff else {}
-                if dp.get("ok"):
-                    # Nullpunkt = aktueller (ggf. umgekehrter) Rohwert -> Anzeige 0 Pa
-                    dc["zero_offset_pa"] = dp["signed_raw_pa"]
-                    ok, msg = True, "Nullpunkt auf %.2f Pa gesetzt." % dp["signed_raw_pa"]
-                else:
-                    ok, msg = False, dp.get("msg") or "Beide Sensoren müssen aktuelle Werte liefern."
-            if ok:
-                cfg_save(cfg)
-            await _send(writer, "200 OK" if ok else "400 Bad Request", "application/json",
-                         json.dumps({"ok": ok, "msg": msg, "zero_offset_pa": dc.get("zero_offset_pa")}))
 
         elif path == "/api/noise-calibrate" and method == "POST":
             data = _json_body(body) or {}
@@ -1353,6 +1438,26 @@ async def _handle_request(reader, writer, request_line):
             cfg = cfg_load()
             if fields.get("theme_mode") in THEME_LABELS:
                 cfg["theme_mode"] = fields["theme_mode"]
+            # eigene Farben (c_bg=#rrggbb ...): nur gueltige uebernehmen, gedimmte Texte leer = automatisch
+            import theme
+            colors = cfg.get("theme_colors") if isinstance(cfg.get("theme_colors"), dict) else {}
+            bad = []
+            for key, label, _ in THEME_ROLE_LABELS:
+                if "c_" + key not in fields:
+                    continue
+                v = fields["c_" + key].strip()
+                c = theme.parse_color(v)
+                if c:
+                    colors[key] = c
+                elif v == "" and key in ("fg_dim", "fg_faint"):
+                    colors[key] = ""
+                else:
+                    bad.append(label)
+            if bad:
+                await _send(writer, "400 Bad Request", "application/json",
+                            json.dumps({"ok": False, "msg": "Keine gültige Farbe (#rrggbb): " + ", ".join(bad)}))
+                return
+            cfg["theme_colors"] = colors
             if fields.get("language") in LANGUAGE_LABELS:
                 cfg["language"] = fields["language"]
             cfg_save(cfg)
@@ -1390,7 +1495,7 @@ async def _handle_request(reader, writer, request_line):
             await _send(writer, "200 OK", "application/json", json.dumps({"ok": True}))
 
         elif path == "/external-sources/save" and method == "POST":
-            # Extern 1-5 (config.py "room_sensor.external_sources"). Wirkt ohne
+            # Extern 1/2 (config.py "room_sensor.external_sources"). Wirkt ohne
             # Neustart: der Live-Reload ruft main.py::_refresh_external_sources()
             # auf, der Abfrage-Task übernimmt Änderungen ebenfalls selbst.
             fields = _parse_qs(body.decode())
@@ -1435,6 +1540,21 @@ async def _handle_request(reader, writer, request_line):
             cfg.setdefault("wled_lights", {})["devices"] = devices
             cfg_save(cfg)
             await _send(writer, "200 OK", "application/json", json.dumps({"ok": True}))
+
+        elif path == "/api/use-logo" and method == "POST":
+            # vorhandenes Logo (.bin) sofort in der Kachel verwenden (Editor: "verwenden")
+            fields = _parse_qs(body.decode())
+            name = _safe_logo_basename(fields.get("filename", ""))
+            path_ = STATIC_DIR + "/" + name + ".bin" if name else None
+            ok = False
+            if path_ and _os is not None:
+                try:
+                    _os.stat(path_)
+                    ok = _use_logo_file(fields.get("profile"), fields.get("widget"), path_) is not None
+                except OSError:
+                    ok = False
+            await _send(writer, "200 OK" if ok else "400 Bad Request", "application/json",
+                         json.dumps({"ok": ok, "path": path_} if ok else {"ok": False, "msg": "Logo oder Kachel nicht gefunden."}))
 
         elif path == "/api/list-logos" and method == "GET":
             # Für die Logo-Verwaltung im Dashboard-Editor (Ergänzung zu
@@ -1567,6 +1687,16 @@ async def _handle_request(reader, writer, request_line):
                             for k in SECRET_WIDGET_KEYS:
                                 if k not in w and k in old:
                                     w[k] = old[k]
+                    if payload.get("layout") == layout_view.PORTRAIT:
+                        # Hochkant-Editor: Position/Größe/An-Aus ins Hochkant-Layout,
+                        # das Querformat bleibt unverändert (layout_view.py)
+                        widgets = layout_view.store_portrait_layout(profile, widgets, profile.get("widgets", []))
+                        try:
+                            rows = int(payload.get("portrait_rows") or 0)
+                        except (TypeError, ValueError):
+                            rows = 0
+                        if rows in layout_view.PORTRAIT_ROWS:
+                            profile["portrait_rows"] = rows
                     profile["widgets"] = widgets
                     if "rotate" in payload:
                         profile["rotate"] = bool(payload.get("rotate"))
@@ -1592,6 +1722,13 @@ async def _handle_request(reader, writer, request_line):
                 cfg = cfg_load()
                 sc = cfg.setdefault("screens", {})
                 sc["swipe"] = bool(data.get("swipe", True))
+                disp = cfg.setdefault("display", {})
+                orient_before = (disp.get("orientation"), bool(disp.get("flip")))
+                if data.get("orientation") in (layout_view.LANDSCAPE, layout_view.PORTRAIT):
+                    disp["orientation"] = data["orientation"]
+                if "flip" in data:
+                    disp["flip"] = bool(data.get("flip"))
+                needs_reboot = (disp.get("orientation"), bool(disp.get("flip"))) != orient_before
                 tabs_before = sc.get("show_tabs", True)
                 sc["show_tabs"] = bool(data.get("show_tabs", True))
 
@@ -1607,7 +1744,7 @@ async def _handle_request(reader, writer, request_line):
                 # Tabs ein/aus: Statusleiste sofort neu aufbauen (Live-Reload)
                 if request_reload and tabs_before != sc["show_tabs"]:
                     request_reload()
-                await _send(writer, "200 OK", "application/json", json.dumps({"ok": True}))
+                await _send(writer, "200 OK", "application/json", json.dumps({"ok": True, "reboot": needs_reboot}))
 
         elif path == "/dashboard/set-active" and method == "POST":
             # Umschalten, welches Profil am GERÄT angezeigt wird, direkt
@@ -1649,23 +1786,25 @@ async def _handle_request(reader, writer, request_line):
                 states = {}
             await _send(writer, "200 OK", "application/json", json.dumps(states))
 
-        elif path.startswith("/api/atom-status/") and method == "GET":
-            # Phase C: zwei unabhängige Boards statt
-            # einem - Board-Index jetzt Teil des Pfads.
-            try:
-                board_index = int(path.rsplit("/", 1)[-1])
-            except ValueError:
-                board_index = -1
-            if atom_get_status:
-                # Gleicher Cache-Key wie das Dashboard (screens/dashboard.py) - ein
-                # einziger Abruf alle 15s bedient Display UND alle offenen Browser-Tabs.
-                status, _seq = fetch_worker.submit_cached(
-                    "atom_status:%d" % board_index, lambda: atom_get_status(board_index), 15)
-                if status is None:
-                    status = {"ok": False, "msg": "wird geladen..."}
+        elif path == "/ui.js" and method == "GET":
+            # Im <head> jeder Seite (web_pages.PAGE_SHELL): Hell/Dunkel (vom Browser gemerkt, Standard
+            # dunkel) und Farbschema (web_ui.color_variant, gilt für alle Geräte) vor dem ersten Zeichnen
+            await _send(writer, "200 OK", "application/javascript; charset=utf-8",
+                        "(function(){var t='dark';try{t=localStorage.getItem('oxinonTheme')||'dark'}catch(e){}"
+                        "document.documentElement.dataset.theme=t;"
+                        "document.documentElement.dataset.accent=%s;})();\n" % json.dumps(_color_variant(_cfg_ro())))
+
+        elif path == "/system/web-variant" and method == "POST":
+            fields = _parse_qs(body.decode())
+            v = (fields.get("color_variant") or "").strip()
+            if v not in COLOR_VARIANTS:
+                await _send(writer, "400 Bad Request", "application/json",
+                            json.dumps({"ok": False, "msg": "Unbekannte Farbvariante"}))
             else:
-                status = {"ok": False, "msg": "nicht verdrahtet"}
-            await _send(writer, "200 OK", "application/json", json.dumps(status))
+                cfg = cfg_load()
+                cfg.setdefault("web_ui", {})["color_variant"] = v
+                cfg_save(cfg)
+                await _send(writer, "200 OK", "application/json", json.dumps({"ok": True}))
 
         elif path.startswith("/static/") and method == "GET":
             # Ein GENERISCHER Handler für ALLE statischen Dateien
@@ -1691,11 +1830,66 @@ async def _handle_request(reader, writer, request_line):
             snapshot = get_widget_snapshot() if get_widget_snapshot else {}
             await _send(writer, "200 OK", "application/json", json.dumps(snapshot))
 
+        elif path == "/api/external-sensors-status" and method == "GET":
+            # Für die /sensors-Seite (Phase B) - im Unterschied zu
+            # /api/climate-ext-status HIER kein Live-Abruf, sondern die
+            # zuletzt vom Hintergrund-Task geholten Werte (siehe
+            # get_external_sensors_state-Docstring oben) - blockiert
+            # diese Anfrage nie, egal wie langsam/unerreichbar eine
+            # externe Quelle gerade ist.
+            state = get_external_sensors_state() if get_external_sensors_state else []
+            await _send(writer, "200 OK", "application/json", json.dumps(state))
+
+        elif path == "/api/climate-ext-status" and method == "GET":
+            # Für die Start-Seite (Live-Werte + Grafiken) - fragt das
+            # externe Gerät (siehe widget_sources.py::fetch_climate_ext(),
+            # z.B. Core2-MiniDash) frisch ab, unabhängig vom (selteneren)
+            # Abruf-Takt des Dashboard-Widgets selbst.
+            cfg = _cfg_ro()
+            # Bugfix (Multi-Dashboard-Feature) - suchte vorher nach der
+            # nicht mehr existierenden Einzel-Dashboard-Struktur, fand
+            # dadurch NIE das climate_ext-Widget, der Live-Spiegel zeigte
+            # dessen Werte deshalb nie an (immer "kein Widget konfiguriert").
+            widgets = _get_active_dashboard_widgets(cfg)
+            climate_ext_widget = next((w for w in widgets if w.get("type") == "climate_ext" or (
+                w.get("type") == "climate" and w.get("sensor") == "url")), None)
+            if climate_ext_widget is None:
+                status = {"ok": False, "msg": "Kein Raumklima-Extern-Widget konfiguriert"}
+            else:
+                status, _seq = fetch_worker.submit_cached(
+                    "climate_ext_web", lambda: widget_sources.fetch_climate_ext(climate_ext_widget), 10)
+                if status is None:
+                    status = {"ok": False, "msg": "wird geladen..."}
+            await _send(writer, "200 OK", "application/json", json.dumps(status))
+
+        elif path.startswith("/api/atom-status/") and method == "GET":
+            # Phase C: zwei unabhängige Boards statt
+            # einem - Board-Index jetzt Teil des Pfads.
+            try:
+                board_index = int(path.rsplit("/", 1)[-1])
+            except ValueError:
+                board_index = -1
+            if atom_get_status:
+                # Gleicher Cache-Key wie das Dashboard (screens/dashboard.py) - ein
+                # einziger Abruf alle 15s bedient Display UND alle offenen Browser-Tabs.
+                status, _seq = fetch_worker.submit_cached(
+                    "atom_status:%d" % board_index, lambda: atom_get_status(board_index), 15)
+                if status is None:
+                    status = {"ok": False, "msg": "wird geladen..."}
+            else:
+                status = {"ok": False, "msg": "nicht verdrahtet"}
+            await _send(writer, "200 OK", "application/json", json.dumps(status))
+
         elif path == "/api/cm4-hub-status" and method == "GET":
             # CM4 SensorHub (cm4_hub.py) - letzter Stand des Hintergrund-
             # Tasks, kein Live-Abruf.
             state = cm4_hub.status_for_api() if cm4_hub is not None else {"enabled": False, "msg": "nicht geladen"}
             await _send(writer, "200 OK", "application/json", json.dumps(state))
+
+        elif path == "/api/lgph" and method == "GET":
+            # Kältekreislauf im log-p-h-Diagramm (lgph.py) aus dem letzten
+            # Hub-Stand - reine Rechnung, kein Netzwerkzugriff.
+            await _send(writer, "200 OK", "application/json", json.dumps(_lgph_payload(query_fields.get("id"))))
 
         elif path == "/cm4-hub/save" and method == "POST":
             try:
@@ -1730,38 +1924,6 @@ async def _handle_request(reader, writer, request_line):
                     hc["alarms"] = al
                 cfg_save(cfg)
                 await _send(writer, "200 OK", "application/json", json.dumps({"ok": True}))
-
-        elif path == "/api/external-sensors-status" and method == "GET":
-            # Für die /sensors-Seite (Phase B) - im Unterschied zu
-            # /api/climate-ext-status HIER kein Live-Abruf, sondern die
-            # zuletzt vom Hintergrund-Task geholten Werte (siehe
-            # get_external_sensors_state-Docstring oben) - blockiert
-            # diese Anfrage nie, egal wie langsam/unerreichbar eine
-            # externe Quelle gerade ist.
-            state = get_external_sensors_state() if get_external_sensors_state else []
-            await _send(writer, "200 OK", "application/json", json.dumps(state))
-
-        elif path == "/api/climate-ext-status" and method == "GET":
-            # Für die Start-Seite (Live-Werte + Grafiken) - fragt das
-            # externe Gerät (siehe widget_sources.py::fetch_climate_ext(),
-            # z.B. Core2-MiniDash) frisch ab, unabhängig vom (selteneren)
-            # Abruf-Takt des Dashboard-Widgets selbst.
-            cfg = _cfg_ro()
-            # Bugfix (Multi-Dashboard-Feature) - suchte vorher nach der
-            # nicht mehr existierenden Einzel-Dashboard-Struktur, fand
-            # dadurch NIE das climate_ext-Widget, der Live-Spiegel zeigte
-            # dessen Werte deshalb nie an (immer "kein Widget konfiguriert").
-            widgets = _get_active_dashboard_widgets(cfg)
-            climate_ext_widget = next((w for w in widgets if w.get("type") == "climate_ext" or (
-                w.get("type") == "climate" and w.get("sensor") == "url")), None)
-            if climate_ext_widget is None:
-                status = {"ok": False, "msg": "Kein Raumklima-Extern-Widget konfiguriert"}
-            else:
-                status, _seq = fetch_worker.submit_cached(
-                    "climate_ext_web", lambda: widget_sources.fetch_climate_ext(climate_ext_widget), 10)
-                if status is None:
-                    status = {"ok": False, "msg": "wird geladen..."}
-            await _send(writer, "200 OK", "application/json", json.dumps(status))
 
         elif path.startswith("/api/atom-toggle/") and method == "POST":
             # Phase C: Pfad jetzt "/api/atom-toggle/<board_index>/<relay_id>"
@@ -1886,6 +2048,30 @@ async def _handle_request(reader, writer, request_line):
                 else:
                     print("ARS-Suche fehlgeschlagen:", res)
             await _send(writer, "200 OK", "application/json", json.dumps({"results": results}))
+
+        elif path == "/system/mode" and method == "POST":
+            # Betriebsart wechseln (edition.py: "online" / "hmi"): Dashboards
+            # der bisherigen Betriebsart parken, die der neuen holen
+            # (config.switch_mode), speichern und neu starten - geladen wird
+            # die neue Betriebsart erst beim Start.
+            fields = _parse_qs(body.decode())
+            new_mode = (fields.get("mode") or "").strip()
+            import edition
+            import config
+            if new_mode not in edition.MODES:
+                await _send(writer, "400 Bad Request", "application/json",
+                            json.dumps({"ok": False, "msg": "Unbekannte Betriebsart"}))
+            elif new_mode == edition.NAME:
+                await _send(writer, "200 OK", "application/json",
+                            json.dumps({"ok": True, "reboot": False, "msg": "Diese Betriebsart läuft schon."}))
+            else:
+                cfg = cfg_load()
+                config.switch_mode(cfg, new_mode)
+                cfg_save(cfg)
+                print("Web-UI: Betriebsart -> %s, Neustart..." % new_mode)
+                _close_after(writer)
+                await _send(writer, "200 OK", "application/json", json.dumps({"ok": True, "reboot": True}))
+                asyncio.create_task(_delayed_reboot())
 
         elif path == "/system/reboot" and method == "POST":
             # Antwort ZUERST verschicken, dann erst neu starten (siehe

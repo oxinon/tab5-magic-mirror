@@ -80,8 +80,8 @@ function updateHeaderStatus() {
     if (!d || !d.verdict) { setPill('hdr-load', '', '…', 'Messung läuft'); return; }
     const kind = d.verdict === 'entspannt' ? 'ok' : (d.verdict === 'ueberlastet' ? 'bad' : 'warn');
     setPill('hdr-load', kind, kind === 'ok' ? '✓' : '!',
-            d.verdict === 'ueberlastet' ? 'überlastet' : d.verdict,
-            'Verzögerung Ø ' + d.lag_avg_ms + ' ms, max. ' + d.lag_max_ms + ' ms');
+            t(d.verdict === 'ueberlastet' ? 'überlastet' : d.verdict),
+            t('Verzögerung Ø {a} ms, max. {m} ms', {a: d.lag_avg_ms, m: d.lag_max_ms}));
   }).catch(() => {});
   return Promise.all([wifi, load]);
 }

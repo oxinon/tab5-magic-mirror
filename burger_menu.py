@@ -98,7 +98,8 @@ class BurgerMenu:
             return  # schon offen - zweites Antippen ignorieren
 
         self._overlay = lv.obj(self.page)
-        self._overlay.set_size(1280, 720)
+        from widgets import screen
+        self._overlay.set_size(screen.W, screen.H)   # quer oder hochkant
         self._overlay.set_pos(0, 0)
         # Blickdicht statt halbtransparent (Nutzerwunsch: Geschwindigkeit
         # vor "Dashboard schimmert schwach durch") - eine halbtransparente

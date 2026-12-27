@@ -19,7 +19,7 @@ Tab5 tatsächlich ankommt, implementiert web_server.py eine passende
 selbst wieder toggle() aufzurufen - sonst würden sich beide Geräte
 gegenseitig endlos hin- und herschalten.
 
-Gleiches Backoff-Prinzip wie api_client.py/ha_client.py: nach einem
+Backoff: nach einem
 Fehlschlag 60s lang sofort fehlschlagen statt jedes Mal erneut auf einen
 Timeout zu warten.
 """
@@ -41,11 +41,10 @@ class AtomClient:
     def __init__(self, base_url):
         self.base_url = base_url.rstrip("/")
         # Ob überhaupt ein Atom-Board konfiguriert ist (siehe config.py
-        # "atom.enabled", von main.py gesetzt) - genau dasselbe Prinzip
-        # wie ha_client.py::HomeAssistantClient.enabled.
+        # "atom_boards[i].enabled", von main.py gesetzt).
         self.enabled = True
-        # Siehe api_client.py::ApiClient.network_available - im AP-/Setup-
-        # Modus ohne Heimnetz gibt es ohnehin keinen Pfad zum Atom.
+        # Im AP-/Setup-Modus ohne Heimnetz gibt es ohnehin keinen Pfad
+        # zum Atom (von main.py::_apply_network_available() gesetzt).
         self.network_available = True
         self._retry_after = 0  # time.time()-Wert; davor sofort fehlschlagen
 

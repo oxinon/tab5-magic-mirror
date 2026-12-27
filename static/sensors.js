@@ -7,6 +7,7 @@
 const EXTERNAL_SOURCES = PAGE_DATA.externalSources;
 // Farbe steht für die QUELLE (gleiche Zuordnung wie im gemeinsamen Design):
 // Lokal = --s1, Extern 1 = --s2, Extern 2 = --s3.
+// Farben für die Slots des SensorHubs
 const SOURCE_DOT = {local: 'var(--s1)', ext: ['var(--s2)', 'var(--s3)', 'var(--s4)', 'var(--s5)', 'var(--s6)']};
 
 function metricHtml(label, value, unit) {
@@ -44,11 +45,13 @@ function updateStatus() {
       quake = s.accel.quake.triggered ? '<span class="pill bad"><i>!</i>Erschütterung</span>'
                                       : '<span class="pill ok"><i>\u2713</i>ruhig</span>';
     }
-    html += sourceLabelHtml('Akustik / Beschleunigung', SOURCE_DOT.local) + '<div class="metric-grid">' +
+    // Beschleunigungssensor (BMI270) nur in der Betriebsart hmi
+    const withAccel = PAGE_DATA.mode !== 'online';
+    html += sourceLabelHtml(withAccel ? 'Akustik / Beschleunigung' : 'Akustik', SOURCE_DOT.local) + '<div class="metric-grid">' +
       metricHtml('Schallpegel', s.mic && s.mic.ok && s.mic.db != null ? s.mic.db.toFixed(0) : null, ' dB') +
-      metricHtml('Beschleunigung', s.accel && s.accel.ok && s.accel.magnitude != null ? s.accel.magnitude.toFixed(2) : null, ' g') +
-      '<div class="metric"><div class="label">Erschütterung</div><div class="value small" style="margin-top:6px;">' +
-        (quake || '-') + '</div></div>' +
+      (withAccel ? metricHtml('Beschleunigung', s.accel && s.accel.ok && s.accel.magnitude != null ? s.accel.magnitude.toFixed(2) : null, ' g') +
+        '<div class="metric"><div class="label">Erschütterung</div><div class="value small" style="margin-top:6px;">' +
+        (quake || '-') + '</div></div>' : '') +
       '</div>';
     document.getElementById('live-local').innerHTML = html;
 
@@ -82,10 +85,10 @@ function saveSettings() {
     method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
     body: 'iaq_baseline_mode=' + encodeURIComponent(iaqMode),
   }).then(r => r.json()).then(() => {
-    const t = 'Gespeichert um ' + new Date().toLocaleTimeString() + ' - wirkt sofort, kein Neustart nötig.';
+    const msgText = t('Gespeichert um {t} - wirkt sofort, kein Neustart nötig.', {t: new Date().toLocaleTimeString(LOCALE)});
     ['save-status', 'iaq-save-status'].forEach(id => {
       const el = document.getElementById(id);
-      if (el) el.textContent = t;
+      if (el) el.textContent = msgText;
     });
   }).catch(() => {
     document.getElementById('save-status').textContent = 'Gerät nicht erreichbar.';
@@ -95,7 +98,7 @@ function saveSettings() {
 function recalibrate() {
   fetch('/recalibrate', {method: 'POST'}).then(r => r.json()).then(() => {
     document.getElementById('recalibrate-status').textContent =
-      'Neu kalibriert um ' + new Date().toLocaleTimeString() + '.';
+      t('Neu kalibriert um {t}.', {t: new Date().toLocaleTimeString(LOCALE)});
   }).catch(() => {
     document.getElementById('recalibrate-status').textContent = 'Gerät nicht erreichbar.';
   });
@@ -109,7 +112,7 @@ function saveSensorOffsets() {
     method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: body,
   }).then(r => r.json()).then(() => {
     document.getElementById('offsets-save-status').textContent =
-      'Gespeichert um ' + new Date().toLocaleTimeString() + ' - wirkt sofort, kein Neustart nötig.';
+      t('Gespeichert um {t} - wirkt sofort, kein Neustart nötig.', {t: new Date().toLocaleTimeString(LOCALE)});
   }).catch(() => {
     document.getElementById('offsets-save-status').textContent = 'Gerät nicht erreichbar.';
   });
@@ -117,7 +120,7 @@ function saveSensorOffsets() {
 
 function saveExternalSources() {
   const parts = [];
-  for (let i = 1; i <= 5; i++) {
+  for (let i = 1; i <= 2; i++) {
     const name = document.getElementById('ext' + i + '-name');
     if (!name) continue;
     parts.push('ext' + i + '_name=' + encodeURIComponent(name.value));
@@ -129,14 +132,14 @@ function saveExternalSources() {
     method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: body,
   }).then(r => r.json()).then(() => {
     document.getElementById('external-sources-save-status').textContent =
-      'Gespeichert um ' + new Date().toLocaleTimeString() + ' - wirkt ohne Neustart, erste Werte nach bis zu 20 s.';
+      t('Gespeichert um {t} - wirkt ohne Neustart, erste Werte nach bis zu 20 s.', {t: new Date().toLocaleTimeString(LOCALE)});
   }).catch(() => {
     document.getElementById('external-sources-save-status').textContent = 'Gerät nicht erreichbar.';
   });
 }
 
-// --- Differenzdruck + Mikrofon ----------------------------------------
-function fmt(v, n) { return v == null ? '--' : Number(v).toFixed(n); }
+// --- Mikrofon ------------------------------------------------------------
+function fmt(v, n) { return v == null ? '--' : Number(v).toFixed(n); }   // ersetzt hier das fmt() aus i18n.js
 function kv(label, value) { return '<div class="kv"><span>' + label + '</span><span>' + value + '</span></div>'; }
 function setStatus(id, text, bad) {
   const el = document.getElementById(id);
@@ -147,19 +150,12 @@ let extrasLoaded = false;
 
 function loadExtras(withConfig) {
   return fetch('/api/sensor-extras').then(r => r.json()).then(d => {
-    const dp = d.diff || {};
-    document.getElementById('dp-status').innerHTML = dp.ok
-      ? kv('Differenzdruck', '<b>' + (dp.dp_pa >= 0 ? '+' : '') + fmt(dp.dp_pa, 1) + ' Pa</b>') +
-        kv('Rohwert', fmt(dp.raw_pa, 2) + ' Pa') + kv('Nullpunkt', fmt(dp.zero_offset_pa, 2) + ' Pa')
-      : '<span class="pill warn"><i>!</i>keine Daten</span> <span class="hint">' + escHtml(dp.msg || '') + '</span>';
     const nz = d.noise || {};
     document.getElementById('noise-status').innerHTML = nz.ok
       ? kv('Pegel', '<b>' + fmt(nz.db, 1) + ' dB</b>') + kv('Spitze seit Start/Reset', fmt(nz.peak_db, 1) + ' dB')
       : '<span class="pill warn"><i>!</i>keine Messung</span> <span class="hint">' + escHtml(nz.msg || '') + '</span>';
     if (withConfig || !extrasLoaded) {
-      const c = d.config || {}, dc = c.diff || {}, nc = c.noise || {};
-      document.getElementById('dp-invert').checked = !!dc.invert;
-      document.getElementById('dp-zero').value = dc.zero_offset_pa || 0;
+      const c = d.config || {}, nc = c.noise || {};
       document.getElementById('noise-cal').value = nc.calibration_offset_db != null ? nc.calibration_offset_db : 100;
       document.getElementById('api-public').checked = !!c.api_data_public;
       extrasLoaded = true;
@@ -179,8 +175,6 @@ function extrasSave(statusId) {
   if (!extrasLoaded) return;
   const num = (id, def) => { const v = parseFloat(document.getElementById(id).value); return isNaN(v) ? def : v; };
   extrasPost('/sensor-extras/save', {
-    invert: document.getElementById('dp-invert').checked,
-    zero_offset_pa: num('dp-zero', 0),
     calibration_offset_db: num('noise-cal', 100),
     api_data_public: document.getElementById('api-public').checked,
   }, statusId);
@@ -208,20 +202,20 @@ function loadCm4Hub() {
     }
     let html = h.ok
       ? '<span class="pill ok"><i>✓</i>verbunden</span> <span class="hint">' + escHtml(h.device || '') +
-        (h.age_s != null ? ' &middot; vor ' + h.age_s.toFixed(0) + ' s' : '') + '</span>'
+        (h.age_s != null ? ' &middot; ' + t('vor {n} s', {n: h.age_s.toFixed(0)}) : '') + '</span>'
       : '<span class="pill warn"><i>!</i>keine Daten</span> <span class="hint">' + escHtml(h.msg || '') + '</span>';
     // Aktive Alarme (gleiche Prüfung wie das Warnsymbol am Tab5)
     (h.alarms || []).forEach(a => {
       html += ' <span class="pill ' + (a.level === 'crit' ? 'bad' : 'warn') + '"><i>!</i>' + escHtml(a.text) + '</span>';
     });
     (h.sensors || []).forEach((s, i) => {
-      html += sourceBlockHtml('Slot ' + s.slot + ': ' + (s.name || '') + (s.model ? ' (' + s.model + ')' : ''),
+      html += sourceBlockHtml(t('Slot {n}', {n: s.slot}) + ': ' + (s.name || '') + (s.model ? ' (' + s.model + ')' : ''),
         s, SOURCE_DOT.ext[i % SOURCE_DOT.ext.length]);
     });
     const d = h.diff;
     if (d) {
       html += d.ok
-        ? kv('Differenzdruck ' + escHtml((d.a || '') + ' - ' + (d.b || '')),
+        ? kv(t('Differenzdruck') + ' ' + escHtml((d.a || '') + ' - ' + (d.b || '')),
              '<b>' + (d.dp_pa >= 0 ? '+' : '') + fmt(d.dp_pa, 1) + ' Pa</b>')
         : kv('Differenzdruck', escHtml(d.msg || 'keine Daten'));
     }
@@ -256,11 +250,14 @@ function saveCm4Hub() {
       },
     }),
   }).then(r => r.json()).then(r => {
-    setStatus('cm4-save-status', r.ok ? 'Gespeichert um ' + new Date().toLocaleTimeString() +
-      ' - wirkt ohne Neustart (erste Werte nach einigen Sekunden).' : 'Fehler beim Speichern.', !r.ok);
+    setStatus('cm4-save-status', r.ok ? t('Gespeichert um {t} - wirkt ohne Neustart (erste Werte nach einigen Sekunden).',
+      {t: new Date().toLocaleTimeString(LOCALE)}) : 'Fehler beim Speichern.', !r.ok);
     setTimeout(loadCm4Hub, 4000);
   }).catch(() => setStatus('cm4-save-status', 'Gerät nicht erreichbar.', true));
 }
 
-loadCm4Hub();
-pollEvery(loadCm4Hub, 5000);
+// Nur in der Betriebsart "hmi" (dort gibt es den Abschnitt "CM4 SensorHub")
+if (document.getElementById('cm4-status')) {
+  loadCm4Hub();
+  pollEvery(loadCm4Hub, 5000);
+}

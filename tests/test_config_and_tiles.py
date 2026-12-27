@@ -4,9 +4,11 @@ import time
 import unittest
 
 import _helpers  # noqa: F401
+_helpers.require_mode("hmi")
 from _helpers import sample, sample_with_plant, reset_hub
 import config
 import cm4_hub
+import edition
 
 
 def _profile(widgets):
@@ -43,6 +45,49 @@ class MigrationTest(unittest.TestCase):
         cfg = config._merge_defaults({}, config.DEFAULTS)
         self.assertIn("alarms", cfg["cm4_hub"])
         self.assertIn("auto_rotate_s", cfg["screens"])
+        # Einstellungen beider Betriebsarten liegen in derselben config.json
+        for common in ("home_assistant", "wled_lights", "server"):
+            self.assertIn(common, cfg)
+        self.assertEqual(cfg["mode"], "hmi")
+
+
+class EditionTest(unittest.TestCase):
+    """HMI-Projekt: Kacheln aus dem Online-Projekt fallen beim Laden weg."""
+
+    def test_foreign_widgets_dropped(self):
+        cfg = _profile([
+            {"id": "clock", "type": "clock", "enabled": True},
+            {"id": "news", "type": "news", "enabled": True},
+            {"id": "todo", "type": "todo", "enabled": False},
+            {"id": "temp", "type": "ha_entity", "entity_id": "sensor.x", "enabled": True},
+            {"id": "wled_light", "type": "wled_light", "enabled": False},
+            {"id": "c1", "type": "climate", "sensor": "ext1", "enabled": True},
+            {"id": "c2", "type": "climate", "sensor": "url", "enabled": True},
+            {"id": "c3", "type": "climate", "sensor": "hub3", "enabled": True},
+            {"id": "hn", "type": "hub_noise", "enabled": True},
+            {"id": "atom1_switches", "type": "relay_pair", "board_index": 0, "enabled": True},
+            {"id": "acceleration", "type": "acceleration", "enabled": True},
+            {"id": "dc", "type": "dc_monitor_light", "enabled": True},
+        ])
+        config._drop_foreign_widgets(cfg)
+        ids = [w["id"] for w in cfg["screens"]["dashboards"][0]["widgets"]]
+        self.assertEqual(ids, ["clock", "c3", "hn", "atom1_switches", "acceleration", "dc"])
+
+    def test_default_widgets_all_supported(self):
+        for w in config._DEFAULT_DASHBOARD_WIDGETS:
+            self.assertIn(w["type"], edition.WIDGET_TYPES, w["id"])
+
+    def test_default_layout_fits_grid(self):
+        cells = set()
+        for w in config._DEFAULT_DASHBOARD_WIDGETS:
+            if not w.get("enabled"):
+                continue
+            r, c = (int(x[1:]) for x in w["position"].split("-"))
+            for cc in range(c, c + w.get("col_span", 1)):
+                self.assertNotIn((r, cc), cells, w["id"])
+                self.assertLessEqual(cc, 4)
+                cells.add((r, cc))
+        self.assertEqual(len(cells), 12, "4x3-Raster voll belegt")
 
 
 class HubTileTextTest(unittest.TestCase):
@@ -141,8 +186,9 @@ class ChartSourceTest(unittest.TestCase):
     def setUp(self):
         reset_hub(cm4_hub)
         cm4_hub.apply(cm4_hub.parse_data(sample_with_plant()))
-        from screens import widget_catalog
-        self.s = widget_catalog.WidgetCatalogScreen.__new__(widget_catalog.WidgetCatalogScreen)
+        # Diagramm-Methoden stecken im HMI-Mixin von DashboardScreen
+        from screens import dashboard
+        self.s = dashboard.DashboardScreen.__new__(dashboard.DashboardScreen)
         self.s.history = None
         self.s.history_long = None
         self.s.external_histories = []

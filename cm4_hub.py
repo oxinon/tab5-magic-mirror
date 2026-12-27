@@ -78,7 +78,7 @@ STATE = {
     "version": 0,            # zählt bei jeder neuen Messrunde hoch
     "sensors": {},           # slot (int) -> normalisierter Sensor-Datensatz
     "diff": None,
-    "noise": None, "motion": None, "cooling": None, "energy": None, "system": None,
+    "noise": None, "motion": None, "cooling": None, "energy": None, "system": None, "hx": None,
     "alarms": [],            # aktive Alarme: [{"key", "text", "level"}], siehe check_alarms()
 }
 
@@ -254,7 +254,8 @@ def parse_data(data):
             "motion": _parse_motion(data.get("motion")),
             "cooling": _parse_cooling(data.get("cooling")),
             "energy": _parse_energy(data.get("energy")),
-            "system": _parse_system(data.get("system"))}
+            "system": _parse_system(data.get("system")),
+            "hx": _parse_hx(data.get("hx"))}
 
 
 # --- weitere Bereiche des Hub-JSON (für die Kacheln Lärm, Bewegung,
@@ -284,6 +285,42 @@ def _parse_motion(m):
             "ratio": _num(q.get("ratio")), "peak_ratio": _num(q.get("peak_ratio")),
             "trigger_ratio": _num(q.get("trigger_ratio")), "events": q.get("events"),
             "last_event_age_s": _num(q.get("last_event_age_s"))}
+
+
+HX_POINTS = ("1", "2", "K")
+
+
+def _parse_hx(h):
+    """Block "hx" (Kühlermessung im h,x-Diagramm, gerechnet vom Hub, hx.py).
+    Werte als Zahlen, Punkte als [x g/kg, t °C], Bewertung als code + args."""
+    if not isinstance(h, dict):
+        return None
+    vals = h.get("values") if isinstance(h.get("values"), dict) else {}
+    pts = h.get("points") if isinstance(h.get("points"), dict) else {}
+    rng = h.get("range") if isinstance(h.get("range"), dict) else {}
+    points = {}
+    for k in HX_POINTS:
+        q = pts.get(k)
+        if isinstance(q, (list, tuple)) and len(q) == 2 and _num(q[0]) is not None and _num(q[1]) is not None:
+            points[k] = (_num(q[0]), _num(q[1]))
+        else:
+            points[k] = None
+    notes = []
+    for n in h.get("notes") or []:
+        if isinstance(n, dict) and n.get("code"):
+            a = n.get("args") if isinstance(n.get("args"), dict) else {}
+            notes.append({"level": n.get("level") or "ok", "code": str(n["code"]),
+                          "args": dict((k, _num(v)) for k, v in a.items())})
+    out = {"ok": bool(h.get("ok")) and points["1"] is not None and points["2"] is not None,
+           "msg": h.get("msg") or "", "msg_code": h.get("msg_code") or "",
+           "level": h.get("level") or "ok", "medium": h.get("medium") or "",
+           "refrigerant": h.get("refrigerant") or "", "p_hpa": _num(h.get("p_hpa")),
+           "label_in": h.get("label_in") or "", "label_out": h.get("label_out") or "",
+           "values": dict((k, _num(v)) for k, v in vals.items() if _num(v) is not None),
+           "points": points, "notes": notes,
+           "range": dict((k, _num(rng.get(k))) for k in ("x_min", "x_max", "t_min", "t_max")
+                         if _num(rng.get(k)) is not None)}
+    return out
 
 
 COOLING_INPUTS = ("hp", "lp", "t_suction", "t_liquid", "t_water1", "t_water2", "p_water1", "p_water2")
@@ -392,7 +429,7 @@ def apply(parsed, ts=None):
     STATE["seq"] = parsed.get("seq")
     STATE["sensors"] = parsed["sensors"]
     STATE["diff"] = diff
-    for key in ("noise", "motion", "cooling", "energy", "system"):
+    for key in ("noise", "motion", "cooling", "energy", "system", "hx"):
         STATE[key] = parsed.get(key)
     STATE["ok"] = True
     STATE["msg"] = "OK"
@@ -460,7 +497,7 @@ def reading(slot):
 
 
 def section(name):
-    """Bereich "noise"/"motion"/"cooling"/"energy"/"system"/"diff" für die
+    """Bereich "noise"/"motion"/"cooling"/"energy"/"system"/"diff"/"hx" für die
     Kacheln - oder {"_offline": True, "msg": ...}, wenn der Hub aus/offline
     ist bzw. den Bereich nicht liefert."""
     if not (STATE["enabled"] or is_enabled()):
@@ -517,7 +554,7 @@ def status_for_api():
             "diff": STATE["diff"], "alarms": STATE["alarms"],
             "alarm_settings": alarm_settings(),
             # Für die Live-Vorschau der SensorHub-Kacheln auf der Startseite
-            "sections": {k: STATE.get(k) for k in ("noise", "motion", "cooling", "energy", "system")}}
+            "sections": {k: STATE.get(k) for k in ("noise", "motion", "cooling", "energy", "system", "hx")}}
 
 
 # ---------------------------------------------------------------------

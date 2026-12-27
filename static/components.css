@@ -1,0 +1,215 @@
+/* =====================================================================
+   OXINON DESIGNVORLAGE – Bausteine (components.css)
+   Liegt auf layout.css und nutzt nur dessen Tokens (--text, --border,
+   --soft-surface …) plus die Daten- und Akzentfarben unten.
+   Aus THE TECHNICIAN (oxinon.com) übernommen.
+   ===================================================================== */
+
+/* ── 1. Zusätzliche Tokens: hell ────────────────────────────────────── */
+:root {
+    --muted: #8a93a3;              /* Einheiten, Achsenbeschriftung, Fußnoten */
+    --field: var(--surface);       /* Hintergrund von Eingabefeldern und Kästchen */
+    --grid: #dfe2e8;               /* feines Diagrammraster */
+    --grid2: #c6ccd6;              /* kräftiges Diagrammraster, Achsenrahmen */
+    --accent: var(--primary-700);  /* Links, „Öffnen ›“, Empfehlungs-Chips */
+
+    /* Datenfarben für Diagramme und Legenden-Punkte (hell) */
+    --d-blue: #2d56a3;   --d-blue-fill: rgba(45, 86, 163, .08);
+    --d-red: #d23f3a;    --d-orange: #c2410c;  --d-amber: #b5650f;
+    --d-cyan: #1b7fa6;   --d-teal: #0e7c86;    --d-green: #1f8a5b;
+    --d-violet: #6b3fc2; --d-gray: #a3adb8;    --d-green-fill: rgba(31, 138, 91, .10);
+
+    --f-body: 'Inter', system-ui, sans-serif;
+}
+
+/* ── 1b. Zusätzliche Tokens: dunkel ─────────────────────────────────── */
+[data-theme="dark"] {
+    --muted: #8c9099;
+    --field: #1f1f1f;
+    --grid: #353535;
+    --grid2: #474747;
+    --accent: var(--blue-300);
+
+    --d-blue: #8ab5e3;   --d-blue-fill: rgba(138, 181, 227, .10);
+    --d-red: #ef6b65;    --d-orange: #f08a4b;  --d-amber: #e09a45;
+    --d-cyan: #5bbbe0;   --d-teal: #4fc3cc;    --d-green: #5cc39d;
+    --d-violet: #b39cf2; --d-gray: #5a636e;    --d-green-fill: rgba(92, 195, 157, .12);
+}
+
+/* ── 1c. Farbschema Rot (Einstellung „Farbschema“) ──────────────────── */
+:root[data-accent="red"] {
+    --primary-900: #e40613; --primary-800: #e40613; --primary-700: #e40613; --primary-600: #e40613;
+    --blue-300: #e40613; --blue-50: #f39aa0; --accent: #e40613;
+}
+[data-accent="red"] .input:focus, [data-accent="red"] .select:focus,
+[data-accent="red"] .form-panel input:focus, [data-accent="red"] .form-panel select:focus { box-shadow: 0 0 0 3px rgba(228, 6, 19, .18); }
+
+/* Im roten Farbschema hebt sich der Gefahr-Button dunkler vom roten Hauptbutton ab */
+[data-accent="red"] .btn-danger { background: linear-gradient(135deg, #5c0a0f, #8f0d16); }
+
+[hidden] { display: none !important; }
+
+/* ── 2. Header und Menü ─────────────────────────────────────────────── */
+.brand a.brand-home { display: flex; align-items: center; gap: 16px; color: inherit; }
+.settings-row-icon svg { width: 18px; height: 18px; display: block; margin: 0 auto; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.settings-row.active { border-color: var(--blue-300); box-shadow: inset 3px 0 0 var(--primary-600); }
+[data-theme="dark"] .settings-row.active { box-shadow: inset 3px 0 0 var(--blue-300); }
+.settings-row-sub { display: block; font-size: .72rem; font-weight: 400; color: var(--text-secondary); }
+
+/* Einstellungszeilen (Sprache, Farbschema): kein Hover-Effekt, Steuerelement rechts */
+/* Passt das Steuerelement nicht mehr neben den Text (lange Beschriftung), rutscht es rechtsbündig in eine zweite Zeile */
+.settings-row.setting { cursor: default; flex-wrap: wrap; row-gap: 8px; }
+.settings-row.setting:hover { transform: none; }
+.settings-row.setting .settings-row-text { white-space: nowrap; }
+.opt-group { display: inline-flex; margin-left: auto; border: 1px solid var(--border); border-radius: 20px; overflow: hidden; background: var(--soft-surface-hover); }
+.opt-group button { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border: 0; background: none; color: var(--text-secondary); font: inherit; font-size: .76rem; font-weight: 500; cursor: pointer; }
+.opt-group button + button { border-left: 1px solid var(--border); }
+.opt-group button:hover { color: var(--text); }
+.opt-group button[aria-pressed="true"] { background: linear-gradient(135deg, var(--primary-900), var(--primary-600)); color: #fff; }
+.swatch { width: 10px; height: 10px; border-radius: 50%; display: inline-block; border: 1px solid rgba(255, 255, 255, .5); }
+.swatch.blue { background: linear-gradient(135deg, #244078, #456199); }
+.swatch.red { background: #e40613; }
+.lang-sel { margin-left: auto; padding: 4px 28px 4px 12px; border: 1px solid var(--border); border-radius: 20px; background-color: var(--soft-surface-hover); color: var(--text); font: inherit; font-size: .8rem; font-weight: 500; cursor: pointer; outline: none; }
+.lang-sel:focus { border-color: var(--blue-300); }
+.lang-sel option { color: #111; background: #fff; }
+
+/* ── 3. Seitenkopf in der Hauptcard ─────────────────────────────────── */
+.page-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 24px; }
+.page-head h2 { font-size: 1rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--text); }
+.page-head .sub { margin-top: 4px; color: var(--text-secondary); font-size: 13px; max-width: 90ch; }
+.tag { padding: 2px 9px; border: 1px solid var(--warn); border-radius: 20px; color: var(--warn); font-size: 11.5px; white-space: nowrap; }
+.stack { display: flex; flex-direction: column; gap: 16px; }
+.panel { min-width: 0; }
+
+/* ── 4. Diagramm-Panel ──────────────────────────────────────────────── */
+.diag { display: flex; flex-direction: column; padding: 12px 12px 8px; }
+.diag-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 16px; padding: 2px 6px 10px; margin-bottom: 4px; border-bottom: 1px solid var(--border); font-size: 13px; color: var(--text-secondary); }
+.diag-title { font-size: 12.5px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: var(--text); }
+.diag-head .nocase { text-transform: none; letter-spacing: 0; font-weight: 500; color: var(--text-secondary); }
+.readout { font-size: 12px; color: var(--text-secondary); min-height: 18px; font-variant-numeric: tabular-nums; }
+.svgbox { position: relative; height: clamp(320px, 40vw, 560px); overflow: hidden; }
+.svgbox > svg { display: block; position: absolute; left: 0; top: 0; width: 100%; height: 100%; font-family: var(--f-body); font-variant-numeric: tabular-nums; }
+@media (max-width: 900px) { .svgbox { height: min(80vw, 420px); } }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 8px 6px 2px; font-size: 12px; color: var(--text-secondary); }
+.legend span { display: flex; align-items: center; gap: 6px; }
+.legend .mk { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.legend .mk.ring { background: none; border: 1.6px solid var(--text); width: 12px; height: 12px; }
+.sw { width: 18px; height: 0; border-top: 2.5px solid; }
+
+/* Ansichtsumschalter (Segment-Buttons) */
+.vh { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.views { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
+.views button { border: 0; padding: 5px 13px; background: var(--field); color: var(--text-secondary); font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.views button + button { border-left: 1px solid var(--border); }
+.views button:hover { background: var(--soft-surface-hover); color: var(--text); }
+.views button[aria-pressed="true"] { background: linear-gradient(135deg, var(--primary-900), var(--primary-600)); color: #fff; }
+
+/* ── 5. Eingabe-Panel: Feldgruppen im Raster, Haarlinien dazwischen ──── */
+form.form-panel { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 1px; padding: 0; margin: 0; overflow: hidden; background: var(--border); }
+.form-panel fieldset { border: 0; margin: 0; padding: 16px 18px; background: var(--soft-surface); display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; align-content: start; min-width: 0; }
+.form-panel legend { float: left; width: 100%; grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; padding: 0 0 8px; margin-bottom: 2px; border-bottom: 1px solid var(--border); font-size: 13px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: var(--text); }
+.form-panel legend i { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+.form-panel label { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; color: var(--text-secondary); min-width: 0; }
+.form-panel label > input, .form-panel label > select { margin-top: auto; }
+.form-panel .wide { grid-column: 1 / -1; }
+.form-panel input[type="number"], .form-panel input[type="text"], .form-panel select {
+    width: 100%; min-width: 0; padding: 7px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+    background: var(--field); color: var(--text); font: inherit; font-size: 13px; font-variant-numeric: tabular-nums; outline: none; }
+.form-panel input:focus, .form-panel select:focus { border-color: var(--blue-300); box-shadow: 0 0 0 3px rgba(138, 181, 227, .25); }
+.unit { color: var(--muted); font-size: 11.5px; }
+.hint { grid-column: 1 / -1; font-size: 12px; color: var(--muted); }
+.pn { font-weight: 600; color: var(--text); }
+.btns { grid-column: 1 / -1; display: flex; gap: 8px; flex-wrap: wrap; }
+.form-panel .btn-ghost { padding: 7px 14px; font-size: 12.5px; }
+@media (min-width: 1000px) {
+    form.form-panel { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    /* Feldgruppe als ganze Zeile, Felder nebeneinander, Button am Ende */
+    .form-panel fieldset.row { grid-column: 1 / -1; grid-template-columns: repeat(var(--cols, 4), minmax(0, 1fr)); }
+    .form-panel fieldset.row > .wide, .form-panel fieldset.row > .btns { grid-column: auto; }
+    .form-panel fieldset.row > .btns { align-self: end; }
+}
+@media (max-width: 768px) { .form-panel fieldset { padding: 14px; } }
+
+/* Segment-Auswahl (Radio) im Formular */
+.segwrap { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.seglbl { font-size: 12.5px; color: var(--text-secondary); }
+.seg { display: flex; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; background: var(--field); }
+.form-panel .seg label { flex: 1; flex-direction: row; justify-content: center; align-items: center; gap: 6px; padding: 7px 6px; cursor: pointer; font-size: 12.5px; }
+.seg input { width: auto; margin: 0; accent-color: var(--primary-600); }
+.form-panel .seg label:has(input:checked) { background: var(--soft-surface-hover); color: var(--text); font-weight: 600; }
+
+/* Checkbox-Chips */
+.form-panel label.cb { flex-direction: row; align-items: center; gap: 8px; padding: 7px 9px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--field); color: var(--text); font-size: 13px; cursor: pointer; }
+.cb input { width: auto; margin: 0; accent-color: var(--primary-600); }
+.cb small { margin-left: auto; color: var(--muted); font-size: 11px; }
+.cb:has(input:checked) { border-color: var(--blue-300); }
+
+/* ── 6. Ergebnis-Panels, Tabellen, Bewertung ────────────────────────── */
+.res { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 16px; align-items: stretch; }
+.res.one { grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 1100px) { .res.three { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.res > .panel { padding: 0; overflow-x: auto; }
+.res > .panel > h2 { margin: 0 18px 4px; padding: 14px 0 10px; border-bottom: 1px solid var(--border); font-size: 13px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: var(--text); }
+.res table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.res td { padding: 6px 18px; border-bottom: 1px solid var(--border); }
+.res tr:last-child td { border-bottom: 0; }
+.res td.v { text-align: right; font-variant-numeric: tabular-nums; }
+.res th { padding: 8px 10px 4px; text-align: right; font-size: 11.5px; font-weight: 500; color: var(--muted); }
+.res th:first-child { text-align: left; padding-left: 18px; }
+/* Datentabelle mit vielen Spalten */
+.res table.data th, .res table.data td { padding: 6px 10px; white-space: nowrap; }
+.res table.data td:first-child, .res table.data th:first-child { padding-left: 18px; }
+.res table.data th.l { text-align: left; }
+.res tr.hl td { background: var(--d-blue-fill); }
+/* Bewertungsliste mit farbigen Punkten */
+.notes { list-style: none; margin: 0; display: flex; flex-direction: column; gap: 8px; padding: 10px 18px 16px; font-size: 13px; }
+.notes li { display: grid; grid-template-columns: 12px 1fr; gap: 10px; align-items: baseline; }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; transform: translateY(1px); }
+.dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--error); }
+.chip { display: inline-block; padding: 0 7px; border: 1px solid currentColor; border-radius: 20px; font-size: 10.5px; line-height: 1.6; white-space: nowrap; }
+.chip.ok { color: var(--ok); } .chip.warn { color: var(--warn); } .chip.bad { color: var(--error); } .chip.rec { color: var(--accent); margin-left: 4px; }
+.foot { color: var(--muted); font-size: 12px; max-width: 95ch; }
+
+/* ── 7. Dashboard: Einstieg, Kennzahlen, Kacheln ────────────────────── */
+.hero { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 16px; }
+.hero .panel { display: flex; flex-direction: column; gap: 10px; }
+@media (max-width: 900px) { .hero { grid-template-columns: minmax(0, 1fr); } }
+.hero-title { font-family: 'Montserrat', 'Inter', sans-serif; font-weight: 700; font-size: clamp(1.25rem, 2.2vw, 1.7rem); letter-spacing: .02em; line-height: 1.25; color: var(--text); text-wrap: balance; }
+.hero-text { color: var(--text-secondary); max-width: 62ch; }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 8px; margin-top: auto; }
+.fact { display: flex; flex-direction: column; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--field); min-width: 0; }
+.fact b { font-size: 1.15rem; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+.fact span { font-size: 11px; letter-spacing: .04em; text-transform: uppercase; color: var(--text-secondary); }
+
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 16px; }
+.tile { display: flex; flex-direction: column; gap: 10px; padding: 0; overflow: hidden; color: var(--text); transition: transform .15s ease, box-shadow var(--transition), border-color var(--transition); }
+.tile:hover { transform: translateY(-2px); box-shadow: var(--shadow-md); border-color: var(--blue-300); color: var(--text); }
+[data-theme="dark"] .tile, [data-theme="dark"] .tile:hover { color: var(--text); }
+.tile:focus-visible { outline: 2px solid var(--blue-300); outline-offset: 2px; }
+.tile-art { height: 132px; border-bottom: 1px solid var(--border); background: var(--field); }
+.tile-art svg { display: block; width: 100%; height: 100%; }
+.tile-body { display: flex; flex-direction: column; gap: 6px; padding: 4px 18px 18px; flex: 1; }
+.tile-body h3 { font-size: 13px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; }
+.tile-body p { color: var(--text-secondary); font-size: 13px; }
+.tile-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: auto; padding-top: 8px; }
+.tile-foot .badges { display: flex; flex-wrap: wrap; gap: 5px; }
+.tile-go { font-size: 12.5px; font-weight: 600; color: var(--accent); white-space: nowrap; }
+/* Ab 1000 px: 12er-Raster. .big = halbe Breite, normal = Viertel. 2 große + 4 kleine schließen bündig. */
+@media (min-width: 1000px) {
+    .tiles { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+    .tiles .tile { grid-column: span 3; }
+    .tiles .tile.big { grid-column: span 6; }
+    .tiles .tile.big .tile-art { height: 150px; }
+}
+.list-row .sum { color: var(--text-secondary); font-size: 12.5px; }
+.empty { color: var(--text-secondary); font-size: 13px; padding: 6px 0; }
+
+/* ── 8. Chinesisch, Koreanisch, Japanisch ───────────────────────────── */
+/* Systemschriften des Geräts (offline auf jedem Betriebssystem), Inter bleibt für lateinische Zeichen und Zahlen */
+:root:lang(zh) { --f-body: 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; }
+:root:lang(ko) { --f-body: 'Inter', 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans CJK KR', 'Noto Sans KR', sans-serif; }
+:root:lang(ja) { --f-body: 'Inter', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Yu Gothic UI', 'Yu Gothic', 'Meiryo', 'Noto Sans CJK JP', 'Noto Sans JP', sans-serif; }
+:root:is(:lang(zh), :lang(ko), :lang(ja)) body, :root:is(:lang(zh), :lang(ko), :lang(ja)) input,
+:root:is(:lang(zh), :lang(ko), :lang(ja)) select, :root:is(:lang(zh), :lang(ko), :lang(ja)) button { font-family: var(--f-body); }
+:root:is(:lang(zh), :lang(ja)) .notes, :root:is(:lang(zh), :lang(ja)) .foot { line-break: strict; }
+:root:lang(ko) .notes, :root:lang(ko) .foot, :root:lang(ko) .tile-body p, :root:lang(ko) .hero-text { word-break: keep-all; }

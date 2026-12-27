@@ -46,6 +46,28 @@ def sample_with_plant():
     return d
 
 
+# Kachelgrößen quer 1280x720 (Karte w x h): 1x1, 2x1, 1x2, 2x2
+TILE_SIZES = ((308, 211), (628, 211), (308, 434), (628, 434))
+
+
+def fresh_labels():
+    """Eigene Attrappe je Label (lv.label() liefert sonst immer dasselbe
+    Objekt) - für Kachel-Tests, die die Texte prüfen."""
+    import contextlib
+    import screens.lgph_widget as lw
+    import screens.hx_widget as hw
+    stack = contextlib.ExitStack()
+    for mod in (lw, hw):
+        stack.enter_context(mock.patch.object(mod, "_label", side_effect=lambda *a, **k: mock.MagicMock()))
+    return stack
+
+
+def last_text(label):
+    """Zuletzt gesetzter Text eines Label-Attrappen-Objekts ('' wenn keiner)."""
+    calls = label.set_text.call_args_list
+    return calls[-1][0][0] if calls else ""
+
+
 def reset_hub(cm4_hub, cfg=None):
     """cm4_hub in einen definierten Ausgangszustand bringen."""
     from sensors.history import TieredHistory
@@ -54,10 +76,20 @@ def reset_hub(cm4_hub, cfg=None):
     cm4_hub.on_update = None
     cm4_hub.STATE.update({"enabled": True, "ok": False, "msg": "Aus", "last_ok_ms": None, "sensors": {},
                           "diff": None, "alarms": [], "noise": None, "motion": None, "cooling": None,
-                          "energy": None, "system": None, "version": 0, "errors": 0})
+                          "energy": None, "system": None, "hx": None, "version": 0, "errors": 0})
     cm4_hub._histories.clear()
     cm4_hub._last_keys.clear()
     cm4_hub._last_diff_key[0] = None
     cm4_hub._alarm_since.clear()
     cm4_hub.diff_history = TieredHistory(keys=("dp_pa",))
     cm4_hub.plant_history = TieredHistory(keys=cm4_hub.PLANT_KEYS)
+
+
+def require_mode(mode):
+    """Testdatei nur in einer Betriebsart ausführen (edition.py; gesetzt über
+    die Umgebungsvariable TAB5_MODE, siehe run_tests.py). Am Anfang einer
+    Testdatei aufrufen - in der anderen Betriebsart gilt sie als übersprungen."""
+    import unittest
+    import edition
+    if edition.NAME != mode:
+        raise unittest.SkipTest("nur Betriebsart %s (aktiv: %s)" % (mode, edition.NAME))

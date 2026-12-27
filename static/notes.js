@@ -22,8 +22,7 @@ function saveNotes(items) {
     body: JSON.stringify({items: items}),
   }).then(r => r.json().then(data => ({ok: r.ok && data.ok, data: data}))).then(res => {
     if (res.ok) {
-      setNotesStatus('Gespeichert um ' + new Date().toLocaleTimeString() +
-                     ' - wirkt innerhalb ca. 1s ohne Neustart.');
+      setNotesStatus(t('Gespeichert um {t} - wirkt innerhalb ca. 1s ohne Neustart.', {t: new Date().toLocaleTimeString(LOCALE)}));
     } else {
       setNotesStatus((res.data && res.data.msg) || 'Speichern fehlgeschlagen.');
     }
@@ -65,7 +64,7 @@ function addNote() {
   if (!text) return;
   const items = collectNotes();
   if (items.length >= maxNotes()) {
-    setNotesStatus('Maximal ' + maxNotes() + ' Notizen möglich - bitte zuerst eine löschen.');
+    setNotesStatus(t('Maximal {n} Notizen möglich - bitte zuerst eine löschen.', {n: maxNotes()}));
     return;
   }
   items.push({text: text, done: false});

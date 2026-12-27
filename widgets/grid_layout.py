@@ -25,8 +25,7 @@ try:
     from widgets.status_bar import BAR_HEIGHT as STATUS_BAR_HEIGHT
 except ImportError:
     STATUS_BAR_HEIGHT = 44  # Fallback, falls status_bar.py nicht importierbar ist
-SCREEN_W = 1280
-SCREEN_H = 720
+from widgets import screen as _screen   # aktuelle Größe (quer/hochkant)
 
 
 def parse_position(position):
@@ -47,7 +46,7 @@ def parse_position(position):
 
 class GridLayout:
     def __init__(self, cols, rows, margin=8, top_offset=STATUS_BAR_HEIGHT,
-                 screen_w=SCREEN_W, screen_h=SCREEN_H, row_h=None):
+                 screen_w=None, screen_h=None, row_h=None):
         """
         row_h: optionale FESTE Zeilenhöhe in Pixeln. Ohne Angabe (None,
         Standardverhalten) wird die Zeilenhöhe wie bisher so berechnet,
@@ -63,6 +62,10 @@ class GridLayout:
         aufruft) statt wie früher alle Zeilen ins sichtbare Fenster zu
         zwängen.
         """
+        if screen_w is None:
+            screen_w = _screen.W
+        if screen_h is None:
+            screen_h = _screen.H
         self.cols = cols
         self.rows = rows
         self.margin = margin

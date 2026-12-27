@@ -46,11 +46,22 @@ function loadLogoList(block) {
 
 function useExistingLogo(buttonEl, name, path) {
   const block = buttonEl.closest('.widget-block');
+  const statusEl = block.querySelector('.f-logo-upload-status');
   block.querySelector('.f-file').value = path;
+  const wid = (JSON.parse(block.dataset.widget || '{}').id) || '';
+  const pid = (window.PAGE_DATA && PAGE_DATA.profileId) || '';
+  fetch('/api/use-logo', {
+    method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+    body: 'filename=' + encodeURIComponent(name) + '&profile=' + encodeURIComponent(pid) + '&widget=' + encodeURIComponent(wid),
+  }).then(r => r.json()).then(res => {
+    const usedMsg = t('{n} wird verwendet - erscheint in ca. 1 s auf dem Tab5.', {n: name});
+    statusEl.textContent = res.ok ? usedMsg : t('Fehler: {e}', {e: res.msg || t('unbekannt')});
+    if (res.ok) logoShowExisting(buttonEl, name, usedMsg);
+  }).catch(() => { statusEl.textContent = 'Gerät nicht erreichbar.'; });
 }
 
 function deleteLogo(buttonEl, name) {
-  if (!confirm('Logo "' + name + '" wirklich löschen?')) return;
+  if (!confirm(t('Logo "{n}" wirklich löschen?', {n: name}))) return;
   fetch('/api/delete-logo', {
     method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
     body: 'filename=' + encodeURIComponent(name),
@@ -59,10 +70,10 @@ function deleteLogo(buttonEl, name) {
     if (res.ok) {
       loadLogoList(block);
     } else {
-      alert('Löschen fehlgeschlagen: ' + (res.msg || 'unbekannt'));
+      alert(t('Löschen fehlgeschlagen: {e}', {e: res.msg || t('unbekannt')}));
     }
   }).catch(() => {
-    alert('Gerät nicht erreichbar.');
+    alert(t('Gerät nicht erreichbar.'));
   });
 }
 
@@ -81,15 +92,25 @@ function logoLoad(inputEl) {
   if (!file) return;
   const block = logoBlock(inputEl);
   const statusEl = block.querySelector('.f-logo-upload-status');
-  const img = new Image();
-  img.onload = () => {
-    block._logoImg = img;
-    block._logoName = file.name.replace(/\.[^.]+$/, '');
-    block._logoVector = /svg/i.test(file.type || file.name);
-    logoConvert(inputEl);
+  // Als data:-URL laden (FileReader) statt blob:-URL: die Sicherheitsregeln
+  // (Content-Security-Policy) der Tab5-Seiten erlauben Bilder nur von "self"
+  // und "data:" - eine blob:-URL wurde blockiert, und JEDES Bild scheiterte
+  // mit "Dieses Bild kann der Browser nicht lesen".
+  statusEl.textContent = 'Bild wird gelesen...';
+  const reader = new FileReader();
+  reader.onerror = () => { statusEl.textContent = 'Datei konnte nicht gelesen werden.'; };
+  reader.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      block._logoImg = img;
+      block._logoName = file.name.replace(/\.[^.]+$/, '');
+      block._logoVector = /svg/i.test(file.type || file.name);
+      logoConvert(inputEl);
+    };
+    img.onerror = () => { statusEl.textContent = t('Dieses Bild kann der Browser nicht lesen (Format: {f}).', {f: file.type || t('unbekannt')}); };
+    img.src = reader.result;
   };
-  img.onerror = () => { statusEl.textContent = 'Dieses Bild kann der Browser nicht lesen.'; };
-  img.src = URL.createObjectURL(file);
+  reader.readAsDataURL(file);
 }
 
 function logoScaled(img, iw, ih, w, h) {
@@ -167,7 +188,7 @@ function logoConvert(el) {
   block._logoBin = logoMakeBin(id);
   block.querySelector('.f-logo-upload-btn').disabled = false;
   block.querySelector('.f-logo-upload-status').textContent =
-    'Neues Logo: ' + w + ' x ' + h + ' px, ' + (block._logoBin.length / 1024).toFixed(0) + ' KB - noch nicht hochgeladen.';
+    t('Neues Logo: {w} x {h} px, {k} KB - noch nicht hochgeladen.', {w: w, h: h, k: (block._logoBin.length / 1024).toFixed(0)});
 }
 
 function logoUpload(buttonEl) {
@@ -179,22 +200,35 @@ function logoUpload(buttonEl) {
   // Name der ausgewählten Bilddatei (Bereinigung auf erlaubte Zeichen hier
   // UND serverseitig, siehe web_server.py::_safe_logo_basename())
   const name = (block._logoName || 'logo1').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 32) || 'logo1';
-  fetch('/api/upload-logo-bin?name=' + encodeURIComponent(name), {
+  // Wie beim Core2: das Tab5 trägt die Datei direkt in diese Kachel ein und
+  // baut das Dashboard neu auf - kein "Alles speichern" mehr nötig.
+  const wid = (JSON.parse(block.dataset.widget || '{}').id) || '';
+  const pid = (window.PAGE_DATA && PAGE_DATA.profileId) || '';
+  const kb = (block._logoBin.length / 1024).toFixed(0);
+  buttonEl.disabled = true;
+  statusEl.textContent = t('Wird hochgeladen ({k} KB) ...', {k: kb});
+  fetch('/api/upload-logo-bin?name=' + encodeURIComponent(name) + '&profile=' + encodeURIComponent(pid) +
+        '&widget=' + encodeURIComponent(wid), {
     method: 'POST', headers: {'Content-Type': 'application/octet-stream'}, body: block._logoBin,
-  }).then(r => r.json()).then(res => {
+  }).then(r => r.json().catch(() => ({ok: false, msg: 'HTTP ' + r.status}))).then(res => {
     if (res.ok) {
       fileFieldEl.value = res.path;
-      statusEl.textContent = 'Hochgeladen: ' + res.path + ' (' + res.w + ' x ' + res.h + ' px) - "Alles speichern" nicht vergessen.';
+      const enabledCb = block.querySelector('.enabled-cb');
+      const off = enabledCb && !enabledCb.checked;
+      statusEl.textContent = t('Hochgeladen: {w} x {h} px.', {w: res.w, h: res.h}) + ' ' + t(res.applied
+        ? (off ? 'In der Kachel eingetragen - die Kachel ist aber ausgeschaltet: oben „An“ setzen und speichern.'
+               : 'Erscheint in ca. 1 s auf dem Tab5.')
+        : 'Bitte noch „Alles speichern“.');
       block._logoBin = null;
-      buttonEl.disabled = true;
       loadLogoList(block);
     } else {
-      statusEl.textContent = 'Fehler: ' + (res.msg || 'unbekannt');
+      buttonEl.disabled = false;
+      statusEl.textContent = t('Fehler: {e}', {e: res.msg || t('unbekannt')});
     }
-  }).catch(() => { statusEl.textContent = 'Gerät nicht erreichbar.'; });
+  }).catch(() => { buttonEl.disabled = false; statusEl.textContent = t('Gerät nicht erreichbar.'); });
 }
 
-function logoShowExisting(buttonEl, name) {
+function logoShowExisting(buttonEl, name, note) {
   // Bereits hochgeladenes Logo (.bin) vom Tab5 laden und in der Vorschau zeigen
   const block = logoBlock(buttonEl);
   const statusEl = block.querySelector('.f-logo-upload-status');
@@ -209,11 +243,18 @@ function logoShowExisting(buttonEl, name) {
       d[i * 4 + 2] = (v & 31) * 255 / 31; d[i * 4 + 3] = u[4 + n * 2 + i];
     }
     logoDrawPreview(block, id);
-    statusEl.textContent = 'Vorschau: ' + name + ' (' + w + ' x ' + h + ' px).';
-  }).catch(() => { statusEl.textContent = 'Vorschau von ' + name + ' nicht möglich.'; });
+    statusEl.textContent = note || t('Vorschau: {n} ({w} x {h} px).', {n: name, w: w, h: h});
+  }).catch(() => { statusEl.textContent = t('Vorschau von {n} nicht möglich.', {n: name}); });
 }
 
-document.querySelectorAll('.f-logo-list').forEach(el => loadLogoList(el.closest('.widget-block')));
+document.querySelectorAll('.f-logo-list').forEach(el => {
+  const block = el.closest('.widget-block');
+  loadLogoList(block);
+  // aktuell verwendetes Logo gleich in der Vorschau zeigen (wie beim Core2)
+  // nur ein wirklich hochgeladenes Logo (Pfad mit Ordner) - der Platzhalter "logo1.bin" ab Werk existiert nicht
+  const curPath = block.querySelector('.f-file').value || '';
+  if (curPath.indexOf('/') >= 0) logoShowExisting(el, curPath.split('/').pop());
+});
 
 function recomputeSpanOptions(row) {
   const group = row.querySelector('.span-radio-group');
@@ -322,12 +363,30 @@ function addTile(type) {
   const holder = document.createElement('div');
   holder.innerHTML = tpl.innerHTML.split('__NEWID__').join(newId);
   const block = holder.firstElementChild;
+  copyLgphSettings(block);
   document.getElementById('active-rows').appendChild(block);
   wireBlock(block);
   updateEditorState();
   block.classList.add('flash');
   block.scrollIntoView({behavior: 'smooth', block: 'center'});
   setTimeout(() => block.classList.remove('flash'), 1600);
+}
+
+// Neue log-p-h-Kachel (Diagramm oder Leistungsdaten): Einstellungen einer
+// vorhandenen log-p-h-Kachel übernehmen (eingeschaltete zuerst), damit beide
+// mit demselben Kältemittel, Volumenstrom ... rechnen.
+const LGPH_FIELDS = ['.f-lgph-ref', '.f-lgph-pmode', '.f-lgph-eta', '.f-lgph-flow', '.f-lgph-cp',
+  '.f-lgph-meters', '.f-lgph-etam'];
+function copyLgphSettings(block) {
+  if (!block.querySelector('.f-lgph-ref')) return;
+  const src = document.querySelector('#active-rows .f-lgph-ref') || document.querySelector('.f-lgph-ref');
+  if (!src) return;
+  const from = src.closest('.widget-block');
+  if (!from) return;
+  LGPH_FIELDS.forEach(cls => {
+    const a = from.querySelector(cls), b = block.querySelector(cls);
+    if (a && b) b.value = a.value;
+  });
 }
 
 function wireBlock(block) {
@@ -385,8 +444,9 @@ function blockTitle(block) {
   // Kurzform für die Vorschau: Klammerzusatz weg, bei Klima/Luftqualität die Quelle dazu
   let text = labelEl ? labelEl.textContent.trim().replace(/\s*\(.*\)\s*$/, '') :
     (typeSel ? typeSel.options[typeSel.selectedIndex].text : 'Kachel');
+  text = t(text);   // Vorschau läuft vor der Übersetzung der Seite
   const src = block.querySelector('.f-tile-sensor');
-  if (src) text += ' - ' + src.options[src.selectedIndex].text.replace(/^Extern \d: /, '').replace(/^SensorHub: /, 'Hub ').replace(/ \(.*\)$/, '');
+  if (src) text += ' - ' + t(src.options[src.selectedIndex].text.replace(/^Extern \d: /, '').replace(/^SensorHub: /, 'Hub ').replace(/ \(.*\)$/, ''));
   return text;
 }
 
@@ -504,7 +564,7 @@ function renderPreview() {
       const cell = document.createElement('div');
       cell.className = 'preview-empty';
       cell.style.gridArea = rr + ' / ' + cc;
-      cell.title = 'frei (r' + rr + '-c' + cc + ')';
+      cell.title = t('frei') + ' (r' + rr + '-c' + cc + ')';
       box.appendChild(cell);
     }
   }
@@ -529,7 +589,7 @@ function renderPreview() {
     const label = document.createElement('span');
     label.textContent = group.map(t => blockTitle(t.block)).join(' / ');
     el.appendChild(label);
-    el.title = label.textContent + ' - ziehen zum Verschieben';
+    el.title = label.textContent + ' - ' + t('ziehen zum Verschieben');
     let next = 0;
     const jump = () => {
       // mehrfach antippen springt reihum zu allen Kacheln dieses Feldes
@@ -558,7 +618,13 @@ function renderPreview() {
   });
   const warn = document.getElementById('preview-warning');
   const n = tiles.filter(t => t.conflict).length;
-  if (warn) warn.textContent = n ? '- ' + n + ' Kacheln liegen übereinander - bitte eine verschieben oder ausschalten' : '';
+  if (warn) warn.textContent = n ? '- ' + t('{n} Kacheln liegen übereinander - bitte eine verschieben oder ausschalten', {n: n}) : '';
+}
+
+// Klima: Adressfeld nur bei Quelle "Anderes Gerät"
+function tileSensorChanged(sel) {
+  const wrap = sel.closest('.widget-details').querySelector('.f-url-wrap');
+  if (wrap) wrap.style.display = sel.value === 'url' ? '' : 'none';
 }
 
 // Diagramm/Gauge: bei Quelle "SensorHub: Anlage" nur die Anlagenwerte als
@@ -577,12 +643,6 @@ function chartSensorChanged(sel) {
   });
   const cur = metric.options[metric.selectedIndex];
   if ((!cur || cur.parentElement.disabled) && firstVisible) metric.value = firstVisible.value;
-}
-
-// Klima: Adressfeld nur bei Quelle "Anderes Gerät"
-function tileSensorChanged(sel) {
-  const wrap = sel.closest('.widget-details').querySelector('.f-url-wrap');
-  if (wrap) wrap.style.display = sel.value === 'url' ? '' : 'none';
 }
 
 function debounce(fn, ms) {  let t;
@@ -611,7 +671,7 @@ function wireGeoSearch(block) {
         // Nur den Ortsnamen selbst (erster Teil vor dem Komma) als
         // Kachel-Titel merken, nicht "Ort, Region, Land" komplett.
         locEl.value = r.label.split(',')[0].trim();
-        selectedEl.textContent = 'Aktuell: ' + r.label + ' (' + r.latitude.toFixed(4) + ', ' + r.longitude.toFixed(4) + ')';
+        selectedEl.textContent = t('Aktuell: {l}', {l: r.label}) + ' (' + r.latitude.toFixed(4) + ', ' + r.longitude.toFixed(4) + ')';
         resultsEl.innerHTML = '';
         input.value = '';
       };
@@ -636,7 +696,7 @@ function wireAgsSearch(block) {
       div.textContent = r.label;
       div.onclick = () => {
         arsEl.value = r.ars;
-        selectedEl.textContent = 'Regionalschlüssel (ARS): ' + r.ars + ' (' + r.label + ')';
+        selectedEl.textContent = t('Regionalschlüssel (ARS): {a}', {a: r.ars}) + ' (' + r.label + ')';
         resultsEl.innerHTML = '';
         input.value = '';
       };
@@ -666,7 +726,13 @@ function applyWidgetDetails(widget, block) {
       if (url) sources.push({ name: nameEl.value.trim() || ('Quelle ' + (i + 1)), feedUrl: url });
     });
     widget.sources = sources;
-    widget.max_items = parseInt(block.querySelector('.f-max-items').value || '5', 10);
+    widget.max_items = Math.max(1, Math.min(15, parseInt(block.querySelector('.f-max-items').value || '5', 10) || 5));
+    const rotEl = block.querySelector('.f-rotation');
+    if (rotEl) widget.rotation_s = Math.max(4, Math.min(120, parseInt(rotEl.value || '8', 10) || 8));
+    const textEl = block.querySelector('.f-news-text');
+    if (textEl) widget.show_text = textEl.checked;
+    const titleEl = block.querySelector('.f-title');
+    if (titleEl) widget.title = titleEl.value.trim().slice(0, 24);
   } else if (type === 'crypto') {
     widget.symbols = block.querySelector('.f-symbols').value.split(',').map(s => s.trim()).filter(Boolean);
     widget.currency = block.querySelector('.f-currency').value;
@@ -744,6 +810,21 @@ function applyWidgetDetails(widget, block) {
     if (urlEl && widget.sensor === 'url') widget.base_url = urlEl.value.trim();
     const titleEl = block.querySelector('.title-input');
     if (titleEl) widget.title = titleEl.value.trim();
+  } else if (type === 'hub_lgph' || type === 'hub_lgph_values') {
+    // log p-h-Diagramm / -Leistungsdaten: Kältemittel, Druckart, Wirkungsgrad, Wasser-Volumenstrom
+    const num = (cls, dflt, lo, hi) => {
+      const v = parseFloat(block.querySelector(cls).value);
+      return isNaN(v) ? dflt : Math.min(hi, Math.max(lo, v));
+    };
+    widget.refrigerant = block.querySelector('.f-lgph-ref').value;
+    widget.pressure_mode = block.querySelector('.f-lgph-pmode').value;
+    widget.eta_is = num('.f-lgph-eta', 0.7, 0.3, 1);
+    widget.water_flow_m3h = num('.f-lgph-flow', 0, 0, 10000);
+    widget.water_cp = num('.f-lgph-cp', 4.19, 2, 4.3);
+    widget.energy_meters = block.querySelector('.f-lgph-meters').value.split(',').map(s => s.trim()).filter(Boolean);
+    widget.eta_motor = num('.f-lgph-etam', 0.9, 0.5, 1);
+    const titleEl = block.querySelector('.title-input');
+    if (titleEl) widget.title = titleEl.value.trim();
   } else if (type.indexOf('hub_') === 0) {
     // Alle CM4-SensorHub-Kacheln: Titel, bei Klima/Luftqualität zusätzlich der Sensor-Slot
     const sensorEl = block.querySelector('.f-hub-sensor');
@@ -751,19 +832,14 @@ function applyWidgetDetails(widget, block) {
     const titleEl = block.querySelector('.title-input');
     if (titleEl) widget.title = titleEl.value.trim();
   } else if (type === 'pressure_diff') {
-    const srcEl = block.querySelector('.f-diff-source');
-    if (srcEl) widget.source = srcEl.value;
-    // Fester Aufbau (immer Extern 1 vs. Extern 2, siehe
-    // web_server.py::_widget_details_html()) - nur Zeitraum + optionaler
-    // Titel sind hier wählbar, kein Sensor/Messgröße-Feld wie bei
-    // bar_chart/line_chart.
+    // Fester Aufbau (Differenzdruck des SensorHubs) - nur Zeitraum +
+    // optionaler Titel sind hier wählbar.
+    widget.source = 'hub';
     widget.range_s = parseInt(block.querySelector('.f-chart-range').value, 10);
     const titleEl = block.querySelector('.title-input');
     if (titleEl) widget.title = titleEl.value.trim();
   } else if (type === 'relay_pair') {
-    // Zwei frei beschriftbare Relais-Labels, direkt in der Zeile selbst
-    // (nicht in einer aufklappbaren Details-Sektion) - siehe
-    // web_server.py::_build_block() relay_pair-Zweig.
+    // Atom-Schalter: zwei frei beschriftbare Relais direkt in der Zeile
     const inputs = Array.from(block.querySelectorAll('.relay-label-input'));
     inputs.sort((a, b) => parseInt(a.dataset.slot, 10) - parseInt(b.dataset.slot, 10));
     widget.labels = inputs.map(el => el.value.trim() || 'Relais');
@@ -818,14 +894,19 @@ function saveDashboardLayout() {
       profile_id: PAGE_DATA.profileId,
       name: nameInput ? nameInput.value.trim() : null,
       rotate: (document.getElementById('profile-rotate') || {checked: true}).checked,
+      layout: PAGE_DATA.layout,
+      portrait_rows: document.getElementById('portrait-rows') ? parseInt(document.getElementById('portrait-rows').value, 10) : null,
       widgets: widgets,
     }),
   }).then(r => r.json()).then(res => {
     if (res.ok) {
       document.getElementById('layout-status').textContent =
-        'Gespeichert um ' + new Date().toLocaleTimeString() + ' - wirkt sofort.';
+        t('Gespeichert um {t} - wirkt sofort.', {t: new Date().toLocaleTimeString(LOCALE)});
+      // Hochkant-Raster (2x4/2x5) geändert: Seite mit dem neuen Raster neu laden
+      const rowsEl = document.getElementById('portrait-rows');
+      if (rowsEl && parseInt(rowsEl.value, 10) !== PAGE_DATA.rows) setTimeout(() => location.reload(), 600);
     } else {
-      document.getElementById('layout-status').textContent = 'Fehler: ' + (res.msg || 'unbekannt');
+      document.getElementById('layout-status').textContent = t('Fehler: {e}', {e: res.msg || t('unbekannt')});
     }
   }).catch(() => {
     document.getElementById('layout-status').textContent = 'Gerät nicht erreichbar.';
@@ -837,14 +918,23 @@ function saveDisplaySettings() {
   fetch('/dashboard/display-settings', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({
+      orientation: document.getElementById('disp-orientation').value,
+      flip: document.getElementById('disp-flip').checked,
       show_tabs: document.getElementById('disp-tabs').checked,
       swipe: document.getElementById('disp-swipe').checked,
       auto_rotate_s: num('disp-rotate'),
       auto_rotate_pause_s: num('disp-pause'),
     }),
   }).then(r => r.json()).then(res => {
-    document.getElementById('display-status').textContent = res.ok
-      ? 'Gespeichert um ' + new Date().toLocaleTimeString() + ' - wirkt sofort.' : 'Fehler beim Speichern.';
+    const el = document.getElementById('display-status');
+    if (!res.ok) { el.textContent = 'Fehler beim Speichern.'; return; }
+    el.textContent = t(res.reboot ? 'Gespeichert um {t} - die Ausrichtung wirkt nach einem Neustart.' : 'Gespeichert um {t} - wirkt sofort.',
+      {t: new Date().toLocaleTimeString(LOCALE)});
+    if (res.reboot && confirm(t('Ausrichtung geändert. Tab5 jetzt neu starten?'))) {
+      fetch('/system/reboot', {method: 'POST'}).catch(() => {});
+      el.textContent = 'Neustart angefordert - Seite lädt in 15 s neu.';
+      setTimeout(() => location.href = '/dashboard', 15000);
+    }
   }).catch(() => {
     document.getElementById('display-status').textContent = 'Gerät nicht erreichbar.';
   });
@@ -860,7 +950,7 @@ function setActiveDashboard() {
         'Als aktives Dashboard gesetzt - wirkt sofort.';
       setTimeout(() => location.reload(), 1000);
     } else {
-      document.getElementById('layout-status').textContent = 'Fehler: ' + (res.msg || 'unbekannt');
+      document.getElementById('layout-status').textContent = t('Fehler: {e}', {e: res.msg || t('unbekannt')});
     }
   }).catch(() => {
     document.getElementById('layout-status').textContent = 'Gerät nicht erreichbar.';
@@ -868,7 +958,7 @@ function setActiveDashboard() {
 }
 
 function rebootDevice() {
-  if (!confirm('Tab5 wirklich neu starten? Nicht gespeicherte Änderungen gehen dabei verloren.')) return;
+  if (!confirm(t('Tab5 wirklich neu starten? Nicht gespeicherte Änderungen gehen dabei verloren.'))) return;
   document.getElementById('layout-status').textContent = 'Neustart angefordert...';
   fetch('/system/reboot', {method: 'POST'}).catch(() => {});
   // Die Verbindung bricht durch den Neustart normalerweise sofort ab -

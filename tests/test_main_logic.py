@@ -1,5 +1,4 @@
-"""Logik aus main.py ohne Gerät: Dashboard-Wechsel (Wischen, automatisch)
-und Extern 1-5 ohne Neustart. main.py selbst braucht M5/LVGL, deshalb werden
+"""Logik aus main.py ohne Gerät: Dashboard-Wechsel (Wischen, automatisch). main.py selbst braucht M5/LVGL, deshalb werden
 nur die betroffenen Funktionen aus dem Quelltext geladen."""
 
 import ast
@@ -10,11 +9,12 @@ import types
 import unittest
 
 import _helpers
+_helpers.require_mode("hmi")
 import config
 from sensors.history import TieredHistory
 
 WANTED = {"_shown_profile_id", "_note_dashboard_switch", "_request_profile_step",
-          "_refresh_external_sources", "_get_shown_dashboard_profile",
+          "_get_shown_dashboard_profile",
           "_get_active_dashboard_profile", "dashboard_rotate_task", "_inactive_ms"}
 
 
@@ -77,36 +77,6 @@ class SwitchingTest(unittest.TestCase):
             task.cancel()
         asyncio.run(run())
         self.assertIsNone(self.ns["_pending_switch"])
-
-
-class ExternalSourcesTest(unittest.TestCase):
-    def setUp(self):
-        self.cfg = config._merge_defaults({}, config.DEFAULTS)
-        self.ext = [{"name": "Extern %d" % (i + 1), "base_url": "", "enabled": False} for i in range(5)]
-        self.hist = [TieredHistory(keys=("temp_c",)) for _ in range(5)]
-        self.hist[0].add({"temp_c": 1.0})
-        self.ns = load_main_functions({
-            "config": types.SimpleNamespace(load_readonly=lambda: self.cfg),
-            "TieredHistory": TieredHistory,
-            "HISTORY_KEYS": ("temp_c", "humidity", "pressure_hpa", "iaq_score", "sound_db"),
-            "external_sources_cfg": self.ext, "external_histories": self.hist,
-            "_ext_api": [{"old": True}] + [None] * 4,
-        })
-
-    def test_new_source_without_reboot(self):
-        self.cfg["room_sensor"]["external_sources"][0].update(
-            {"name": "Keller", "base_url": "http://192.168.4.2", "enabled": True})
-        self.assertTrue(self.ns["_refresh_external_sources"]())
-        self.assertEqual(self.ext[0], {"name": "Keller", "base_url": "http://192.168.4.2", "enabled": True})
-        self.assertEqual(len(self.ns["external_histories"][0]), 0, "neue Adresse: neuer Verlauf")
-        self.assertIsNone(self.ns["_ext_api"][0])
-        self.assertFalse(self.ns["_refresh_external_sources"](), "zweiter Aufruf: nichts zu tun")
-
-    def test_rename_keeps_history(self):
-        self.ext[0].update({"base_url": "http://a", "enabled": True})
-        self.cfg["room_sensor"]["external_sources"][0].update({"name": "Neu", "base_url": "http://a", "enabled": True})
-        self.assertTrue(self.ns["_refresh_external_sources"]())
-        self.assertEqual(len(self.ns["external_histories"][0]), 1)
 
 
 if __name__ == "__main__":
