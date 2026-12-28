@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> **This project is outdated and no longer maintained.** It has been replaced by **[Tab5 Home](https://github.com/oxinon/tab5-home)**,
+> which was written from scratch.
+
 # Tab5 Magic Mirror
 
 A customizable "magic mirror" style dashboard for the [M5Stack Tab5](https://docs.m5stack.com/en/core/Tab5) (ESP32-P4), built on UIFlow2 / MicroPython. It runs a full-screen LVGL dashboard on the device itself, plus a built-in web UI for configuration, widget management, and live sensor/system data — no companion app, no cloud service required.
